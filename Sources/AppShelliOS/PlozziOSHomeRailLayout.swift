@@ -22,8 +22,9 @@ struct PlozziOSHomeRowSlot<Content: View>: View {
         if isLibraryRow { return .landscape }
         switch presentation.source {
         case let .home(row): return row.style == .landscape ? .landscape : .poster
-        case let .library(row): return row.section.style == .landscape ? .landscape : .poster
+        case let .library(row): return row.cardStyle == .landscape ? .landscape : .poster
         case .liveTV: return .landscape
+        case .releases: return UpcomingHomeRow.artworkStyle
         }
     }
 
@@ -31,7 +32,7 @@ struct PlozziOSHomeRowSlot<Content: View>: View {
         switch presentation.source {
         case let .home(row): row.displayName
         case let .library(row): row.section.displayName
-        case .liveTV: presentation.choice.localizedTitle.map(Text.init) ?? Text(verbatim: presentation.choice.title)
+        case .liveTV, .releases: presentation.choice.displayName
         }
     }
 
@@ -39,7 +40,7 @@ struct PlozziOSHomeRowSlot<Content: View>: View {
         switch presentation.source {
         case let .home(row): row.failure != nil && row.items.isEmpty && row.libraries.isEmpty
         case let .library(row): row.issue != nil || row.failure != nil
-        case .liveTV: false
+        case .liveTV, .releases: false
         }
     }
 
@@ -109,20 +110,20 @@ private struct PlozziOSHomeRowFootprint: View {
         } else {
             PlozziOSMediaSection(
                 title: title, artworkInset: !isLibraryRow && cardStyle == .framed ? metrics.cardInset : 0,
-                reservesBrowseSpace: !isLibraryRow
+                reservesBrowseSpace: !isLibraryRow,
+                reservesRefreshStatusSpace: isContinueWatching
             ) {
                 Group {
                     if isLibraryRow {
                         PlozziOSHomeLibraryCard(
                             library: nil, artworkSource: nil,
-                            width: metrics.usesDesktopSizing ? metrics.landscapeWidth
-                                : metrics.density.iOSHomeLibraryWidth(horizontalSizeClass: sizeClass)
+                            width: PlozziOSMediaLayout.libraryWidth(
+                                in: viewportWidth, metrics: metrics, sizeClass: sizeClass, cardStyle: cardStyle
+                            )
                         )
                         .environment(\.plozzCardCaptionSettings, captions)
                     } else if isLiveTV {
-                        Color.clear.frame(height: metrics.cardSlotWidth(
-                            for: .landscape, cardStyle: cardStyle
-                        ) * 9 / 16)
+                        Color.clear.frame(height: metrics.landscapeWidth * 9 / 16)
                     } else {
                         SkeletonCardView(
                             style: style == .landscape ? .landscape : .poster,

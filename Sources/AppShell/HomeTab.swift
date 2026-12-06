@@ -35,7 +35,6 @@ enum HomeTabRoot {
     case home
     case watchlist
     case upcoming
-    case discover
     /// One library's grid.
     case library(MediaLibrary)
     /// The combined grid over every browsable library the profile can see.
@@ -152,7 +151,7 @@ struct HomeTab: View {
     /// is why "play from a media-share folder" only fired once you backed out to
     /// Home). These bindings drive that root-level host.
     @Binding var playRequest: PlayRequest?
-    @Binding var resumePrompt: MediaItem?
+    @Binding var resumePrompt: PlaybackResumeIntent?
     @Binding var pendingPlaylistOrigin: VideoPlaylistPlaybackOrigin?
     /// A person page raised by the in-player Cast card, to push once the player
     /// has closed. Non-nil only while THIS tab is the one on screen, so the two
@@ -179,6 +178,7 @@ struct HomeTab: View {
 
     @State private var path = NavigationPath()
     @State private var heroRequestFailure: SeerRequestFailure?
+    @State private var linkedPlaybackError: AppError?
     @State private var heroRequestConfirmation: LocalizedStringResource?
     /// Handles owned above the tab so tab re-hosting cannot destroy them.
     let runtime: HomeTabRuntime
@@ -235,44 +235,10 @@ struct HomeTab: View {
             watchlistRoot
         case .upcoming:
             UpcomingView(model: sharedHomeViewModel.upcoming, interval: UpcomingFeedLoader.window())
-        case .discover:
-            discoverRoot
         case let .library(library):
             libraryBrowse(for: library, isNavigationRoot: true)
         case let .allLibraries(libraries):
             allLibrariesBrowse(libraries)
-        }
-    }
-
-    @ViewBuilder
-    private var discoverRoot: some View {
-        if heroSettings.allowsDiscovery, isProfileAuthorized() {
-            let profileID = profilesModel?.activeProfileID
-            let visibility = homeVisibility.visibility
-            DiscoverBrowseView(model: DiscoverRuntime.makeModel(
-                namespace: libraryPreferencesNamespace,
-                accounts: accounts,
-                identitySources: identitySources,
-                visibility: visibility,
-                seer: seer,
-                language: locale.identifier,
-                pendingWatchMutations: pendingWatchMutations,
-                isCurrent: {
-                    heroSettings.allowsDiscovery && isProfileAuthorized()
-                        && profilesModel?.activeProfileID == profileID
-                        && homeVisibility.visibility == visibility
-                }
-            ), isActive: isActiveTab && path.isEmpty) { feed, items, loading, loadMore in
-                MediaRowView(
-                    title: Text(feed.title), items: items,
-                    spoilerSettings: spoilerSettings,
-                    isCovered: !path.isEmpty,
-                    loadingPlaceholderCount: loading ? 6 : 0,
-                    onSelect: { navigate($0) }
-                )
-                .loadingMore(loadMore)
-            }
-            .id("\(seer.connectionRevision)|\(locale.identifier)|\(visibility.disabledKeys.sorted())")
         }
     }
 
@@ -328,7 +294,8 @@ struct HomeTab: View {
                 contentStore: homeContentStore,
                 identitySources: identitySources,
                 currentVisibility: { homeVisibility.visibility },
-                prepareVisibility: { await homeVisibility.prepareServerDefaults(accounts: accounts) },
+                prepareHomeVisibility: { await homeVisibility.prepareServerDefaults(accounts: accounts, homeLoad: $0) },
+                isSnapshotAccessAllowed: { [allows = runtime.allowsSnapshot, scope = runtime.scopeKey] in allows(scope) },
                 sectionDiagnostics: homeVisibility.sectionDiagnostics,
                 pendingWatchMutations: pendingWatchMutations,
                 recentlyAppliedRecency: appliedWatchRecency,
@@ -337,9 +304,11 @@ struct HomeTab: View {
                     let policy = ArtworkPresentationPolicy(
                         area: .topShelf,
                         settings: ArtworkSettingsStore(namespace: libraryPreferencesNamespace).load(),
-                        providers: MetadataProviderSettingsStore().load()
+                        providers: MetadataProviderSettingsStore().load(),
+                        logoLanguage: locale.identifier
                     )
                     await TopShelfPublisher.publish(
+                        for: runtime.scopeKey, publication: runtime.topShelf,
                         continueWatching: continueWatching,
                         latest: latest,
                         locale: locale,
@@ -729,7 +698,15 @@ struct HomeTab: View {
             .navigationDestination(for: LibraryDetailRoute.self) { route in
                 // Opened from a library tile: default detail + playback to THAT
                 // library's server (the picker still lets the user switch).
-                itemDetail(for: route.item, libraryOrigin: route.originAccountID)
+                if let scope = route.mediaLinkScope {
+                    if runtime.pendingPlay.scope(for: runtime.scopeKey) == scope {
+                        titleDetail(for: route.item, libraryOrigin: route.originAccountID, mediaLinkScope: scope)
+                    } else {
+                        MediaSourceUnavailableView()
+                    }
+                } else {
+                    itemDetail(for: route.item, libraryOrigin: route.originAccountID)
+                }
             }
             .navigationDestination(for: PlaylistDetailRoute.self) { route in
                 titleDetail(
@@ -843,6 +820,35 @@ struct HomeTab: View {
                 accounts: accounts,
                 scopeKey: runtime.scopeKey,
                 isActive: isActiveTab,
+                mediaPresentationReady: runtime.mediaLinkPresentationReady,
+                resolveMediaLink: runtime.resolveMediaLink,
+                trailerPolicy: { heroBackground.settings.trailerSources },
+                watchlistHandler: mediaItemActionHandler,
+                onMediaBegin: {
+                    playRequest = nil
+                    resumePrompt = nil
+                },
+                onMediaResolved: { item, playback, request in
+                    let queue = runtime.pendingPlay
+                    let key = runtime.scopeKey
+                    guard let scope = queue.scope(for: key) else { return }
+                    withCinematicDetailNavigation(for: item) {
+                        path.append(LibraryDetailRoute(item: item, originAccountID: item.sourceAccountID, mediaLinkScope: scope))
+                    }
+                    guard let playback else { return }
+                    Task { @MainActor in
+                        await Task.yield()
+                        guard queue.allowsPresentation(request, scope: key) else { return }
+                        if playback.isTrailer {
+                            guard heroBackground.settings.trailerSources.allows(playback) else { return }
+                            if playback.isYouTubeTrailer {
+                                await trailerOpening.open(playback)
+                                return
+                            }
+                        }
+                        presentPlay(playback, linkAuthorization: { queue.allowsPresentation(request, scope: key) })
+                    }
+                },
                 // Open the title's page, then start it. Playing straight from the
                 // shelf left the viewer on Home the moment they backed out — the
                 // title they had just been watching nowhere in sight, and no way
@@ -1160,8 +1166,29 @@ struct HomeTab: View {
         let accounts: [ResolvedAccount]
         let scopeKey: String
         let isActive: Bool
+        var mediaPresentationReady = true
+        var resolveMediaLink: @MainActor (MediaDeepLink, [ResolvedAccount], LibraryMatchScope) async throws -> [MediaItem] = { _, _, _ in
+            throw AppError.notFound
+        }
+        var trailerPolicy: () -> TrailerSourcePolicy = { .off }
+        var watchlistHandler: (any MediaItemActionHandling)?
+        var onMediaBegin: () -> Void = {}
+        var onMediaResolved: (MediaItem, MediaItem?, PendingPlayRequest.Request) -> Void = { _, _, _ in }
         let onResolved: (MediaItem, TopShelf.ItemReference.Action) -> Void
         @State private var failure: AppError?
+        @State private var choice: Choice?
+
+        private struct Choice {
+            let request: PendingPlayRequest.Request
+            let items: [MediaItem]
+            let scope: String
+        }
+
+        private var currentChoice: Choice? {
+            guard isActive, mediaPresentationReady, let choice, choice.scope == scopeKey,
+                  pendingPlay.allowsPresentation(choice.request, scope: scopeKey) else { return nil }
+            return choice
+        }
 
         var body: some View {
             Color.clear
@@ -1176,8 +1203,23 @@ struct HomeTab: View {
                     request: pendingPlay.request,
                     accountIDs: accounts.map(\.account.id),
                     scopeKey: scopeKey,
+                    mediaScope: mediaPresentationReady && pendingPlay.request?.isMediaLink == true
+                        ? pendingPlay.scope(for: scopeKey) : nil,
                     isActive: isActive
                 )) { await route() }
+                .confirmationDialog("Choose a title", isPresented: Binding(
+                    get: { currentChoice != nil }, set: { if !$0 { choice = nil } }
+                ), titleVisibility: .visible, presenting: currentChoice) { selection in
+                    ForEach(selection.items.indices, id: \.self) { index in
+                        let item = selection.items[index]
+                        Button {
+                            guard isActive, pendingPlay.allowsPresentation(selection.request, scope: selection.scope)
+                            else { return }
+                            pendingPlay.select(item, for: selection.request, scope: selection.scope)
+                        } label: { choiceLabel(item) }
+                    }
+                    Button("Cancel", role: .cancel) {}
+                }
                 .alert(
                     "Unable to Open Title",
                     isPresented: Binding(
@@ -1197,6 +1239,7 @@ struct HomeTab: View {
             let request: PendingPlayRequest.Request?
             let accountIDs: [String]
             let scopeKey: String
+            let mediaScope: PendingPlayRequest.Scope?
             let isActive: Bool
         }
 
@@ -1207,18 +1250,71 @@ struct HomeTab: View {
             // something to resolve against.
             guard !accounts.isEmpty else { return }
 
+            choice = nil
+            failure = nil
             do {
-                let item = try await TopShelfItemResolver.resolve(request.reference, accounts: accounts)
-                try Task.checkCancellation()
-                guard pendingPlay.consume(request) else { return }
-                failure = nil
-                onResolved(item, request.reference.action)
+                switch request.destination {
+                case .shelf(let reference):
+                    let item = try await TopShelfItemResolver.resolve(reference, accounts: accounts)
+                    try Task.checkCancellation()
+                    guard pendingPlay.consume(request) else { return }
+                    onResolved(item, reference.action)
+                case .media(let link, let selection):
+                    guard mediaPresentationReady, let scope = pendingPlay.beginMedia(request, scope: scopeKey) else { return }
+                    onMediaBegin()
+                    let libraries = LibraryMatchScope(accountIDs: Set(accounts.map(\.account.id)),
+                                                      disabledKeys: scope.hiddenLibraries)
+                    let items = try await resolveMediaLink(link, accounts, libraries)
+                        .filter { libraries.allows(accountID: $0.sourceAccountID, libraryID: $0.libraryID) }
+                    try Task.checkCancellation()
+                    guard pendingPlay.allowsPresentation(request, scope: scopeKey) else { return }
+                    if selection == nil, items.count > 1 {
+                        guard pendingPlay.consume(request) else { return }
+                        choice = Choice(request: request, items: items, scope: scopeKey)
+                        return
+                    }
+                    guard let match = items.first(where: { selection?.matches($0) ?? true }),
+                          let account = accounts.first(where: { $0.account.id == match.sourceAccountID })
+                    else { throw AppError.notFound }
+                    let item = match.pinningMediaLinkSource(account.account.id)
+                    var playback: MediaItem?
+                    if link.play {
+                        let target = try await HeroPlayTargetResolver.linkedPlaybackTarget(
+                            for: item, provider: account.provider, scope: libraries
+                        )
+                        playback = target.pinningMediaLinkSource(account.account.id)
+                    } else if link.videoAction == .trailer {
+                        playback = try await VideoIntentAction.trailer(
+                            for: item, provider: account.provider, scope: libraries, policy: trailerPolicy,
+                            isCurrent: { pendingPlay.allowsPresentation(request, scope: scopeKey) }
+                        )
+                    }
+                    try Task.checkCancellation()
+                    guard pendingPlay.allowsPresentation(request, scope: scopeKey) else { return }
+                    if link.videoAction == .addToWatchlist || link.videoAction == .removeFromWatchlist {
+                        try VideoIntentAction.setWatchlist(link.videoAction == .addToWatchlist, item: item, handler: watchlistHandler)
+                    }
+                    guard pendingPlay.consume(request) else { return }
+                    onMediaResolved(item, playback, request)
+                }
             } catch {
+                if case .media = request.destination,
+                   !pendingPlay.allowsPresentation(request, scope: scopeKey) { return }
                 guard !Task.isCancelled, !(error is CancellationError),
                       (error as? AppError) != .cancelled, pendingPlay.consume(request) else { return }
-                PlozzLog.app.error("Unable to resolve the Top Shelf action in the active account scope.")
-                failure = error as? AppError ?? .unknown("Top Shelf item unavailable")
+                PlozzLog.app.error("Unable to resolve a title link in the active account scope.")
+                failure = error as? AppError ?? (request.isMediaLink ? .notFound : .unknown("Top Shelf item unavailable"))
             }
+        }
+
+        private func choiceLabel(_ item: MediaItem) -> Text {
+            let server = accounts.first { $0.account.id == item.sourceAccountID }?.account.server.name
+            let separator = Text(verbatim: " · ")
+            var title = Text(verbatim: item.title)
+            if let kind = item.kind.mediaLinkChoiceLabel { title = title + separator + Text(kind) }
+            let details = [item.productionYear.map { String($0) }, item.edition, server]
+                .compactMap { $0 }.joined(separator: " · ")
+            return details.isEmpty ? title : title + separator + Text(verbatim: details)
         }
     }
 
@@ -1284,14 +1380,21 @@ struct HomeTab: View {
     private var detailEnvironment: DetailOpenEnvironment {
         let accounts = self.accounts
         let identitySources = self.identitySources
+        let accountIDs = Set(accounts.map(\.account.id))
+        let profileID = profilesModel?.activeProfileID
+        let scope = LibraryMatchScope(accountIDs: accountIDs, disabledKeys: homeVisibility.visibility.disabledKeys)
+        let libraryScope: @MainActor @Sendable () -> LibraryMatchScope? = { [profilesModel, isProfileAuthorized, homeVisibility] in
+            guard isProfileAuthorized(), profilesModel?.activeProfileID == profileID else { return nil }
+            return LibraryMatchScope(accountIDs: accountIDs, disabledKeys: homeVisibility.visibility.disabledKeys)
+        }
         let seer = self.seer
         let runtime = self.runtime
         let metadataLanguage = locale.identifier
         return DetailOpenEnvironment(
             resolveProvider: { try resolveProvider($0, in: accounts) },
             resolveOptionalProvider: { resolveOptionalProvider($0, in: accounts) },
-            identitySources: identitySources,
-            crossServerSourceResolver: crossServerSourceResolver(in: accounts, identitySources: identitySources),
+            identitySources: scope.scopedIndex(identitySources),
+            crossServerSourceResolver: crossServerSourceResolver(in: accounts, identitySources: identitySources, libraryScope: libraryScope),
             continueWatchingSnapshot: { runtime.continueWatchingForDetail },
             ratingsProvider: ratingsProvider,
             metadataLanguage: metadataLanguage,
@@ -1306,6 +1409,7 @@ struct HomeTab: View {
                 makeRelatedTitlesLoader(
                     in: accounts,
                     identitySources: identitySources,
+                    libraryScope: libraryScope,
                     displayMode: $0
                 )
             },
@@ -1367,7 +1471,7 @@ struct HomeTab: View {
     @ViewBuilder
     private func titleDetail(
         for item: MediaItem, libraryOrigin: String?,
-        playlistOrigin: VideoPlaylistPlaybackOrigin? = nil
+        playlistOrigin: VideoPlaylistPlaybackOrigin? = nil, mediaLinkScope: PendingPlayRequest.Scope? = nil
     ) -> some View {
         // A discovery (Seerr) title that isn't in the library — e.g. a "More Info"
         // tap on a *not-owned* featured hero slide — routes to the request-focused
@@ -1375,11 +1479,20 @@ struct HomeTab: View {
         // titles (available/partiallyAvailable) are NOT discovery: they resolve to
         // a real library copy via the identity index, so they keep the normal
         // playable detail page.
-        if let model = try? titleDetailViewModel(for: item, libraryOrigin: libraryOrigin) {
+        let detailSeed = if mediaLinkScope != nil, item.kind == .season, let seriesID = item.seriesID {
+            SeriesEpisodeEntry.seriesSeed(from: item, seriesID: seriesID, sourceAccountID: item.sourceAccountID)
+        } else { item }
+        if let model = try? titleDetailViewModel(for: detailSeed, libraryOrigin: libraryOrigin) {
             ItemDetailView(
                 viewModel: model,
                 spoilerSettings: spoilerSettings,
-                onPlay: { requestPlay($0, playlistOrigin: playlistOrigin) },
+                onPlay: { target in
+                    if let scope = mediaLinkScope, target.explicitSourceSelection {
+                        playLinkedDetail(target.retainingLinkedLibrary(from: item), scope: scope)
+                    } else {
+                        requestPlay(target, playlistOrigin: playlistOrigin)
+                    }
+                },
                 onSelectChild: { navigate($0, libraryOrigin: libraryOrigin) },
                 onNavigate: { navigate($0, asOwnSubject: $0.kind == .episode) },
                 onSelectPerson: { person, accountID in
@@ -1388,7 +1501,8 @@ struct HomeTab: View {
                 stackDepth: detailStackDepth,
                 heroTrailerResolver: makeHeroTrailerResolver(),
                 preservesHeroTrailerOnDisappear: preservesHeroTrailerOnReturn,
-                initialSeasonID: item.seasonID,
+                initialSeasonID: detailSeed.seasonID,
+                linkedPlaybackItem: mediaLinkScope != nil ? item : nil,
                 seerConnected: seer.isConfigured,
                 onRequest: { item in
                     let outcome = await seer.request(item, identity: activeSeerrIdentity)
@@ -1406,8 +1520,28 @@ struct HomeTab: View {
                 requestActingName: requestActingName,
                 confirmAdminRequest: confirmAdminRequest
             )
+            .alert("Unable to Open Title", isPresented: Binding(
+                get: { linkedPlaybackError != nil }, set: { if !$0 { linkedPlaybackError = nil } }
+            ), presenting: linkedPlaybackError) { _ in Button("OK", role: .cancel) {} } message: { Text($0.userMessage) }
         } else {
             MediaSourceUnavailableView()
+        }
+    }
+
+    private func playLinkedDetail(_ item: MediaItem, scope: PendingPlayRequest.Scope) {
+        let queue = runtime.pendingPlay
+        let key = runtime.scopeKey
+        let isCurrent = { @MainActor in queue.scope(for: key) == scope }
+        guard isCurrent(), let source = accounts.first(where: { $0.account.id == item.sourceAccountID }) else { return }
+        let libraries = LibraryMatchScope(accountIDs: Set(accounts.map(\.account.id)), disabledKeys: scope.hiddenLibraries)
+        Task { @MainActor in
+            do {
+                let target = try await HeroPlayTargetResolver.linkedPlaybackTarget(for: item, provider: source.provider, scope: libraries)
+                guard !Task.isCancelled, isCurrent() else { return }
+                presentPlay(target.pinningMediaLinkSource(source.account.id), linkAuthorization: isCurrent)
+            } catch {
+                if !Task.isCancelled, isCurrent() { linkedPlaybackError = error as? AppError ?? .notFound }
+            }
         }
     }
 
@@ -1454,7 +1588,8 @@ struct HomeTab: View {
     /// Presents the player for an already-resolved, directly-playable `target`
     /// (movie or episode), honoring the profile's resume confirmation preference.
     private func presentPlay(
-        _ target: MediaItem, playlistOrigin: VideoPlaylistPlaybackOrigin? = nil
+        _ target: MediaItem, playlistOrigin: VideoPlaylistPlaybackOrigin? = nil,
+        linkAuthorization: (@MainActor () -> Bool)? = nil
     ) {
         if target.opensExternalSource {
             do {
@@ -1463,6 +1598,7 @@ struct HomeTab: View {
                 Task {
                     await externalOpening.open(target, provider: provider) {
                         profilesModel?.activeProfileID == profileID && isProfileAuthorized()
+                            && linkAuthorization?() != false
                     }
                 }
             } catch {
@@ -1470,27 +1606,25 @@ struct HomeTab: View {
             }
             return
         }
+        let intent = PlaybackResumeIntent(target, linkAuthorization: linkAuthorization)
+        guard intent.isAuthorized else { return }
         pendingPlaylistOrigin = playlistOrigin
-        if target.effectiveDiscPlayback(default: playbackSettings.discPlayback) != .openMenu,
-           playbackSettings.shouldAskBeforeResuming(at: target.resumePosition) {
-            HandoffDiagnostics.emit(
-                "tap RESUME_PROMPT item=\(target.id) provider=\(target.sourceAccountID ?? "nil")"
-            )
-            playRequest = nil
-            resumePrompt = target
-        } else {
-            let playlist: VideoPlaylistPlaybackContext? = playlistOrigin.flatMap { origin in
+        intent.present(settings: playbackSettings, playRequest: $playRequest, resumePrompt: $resumePrompt) {
+            playlistOrigin.flatMap { origin in
                 guard let provider = try? resolveProvider(origin.accountID, in: accounts) else { return nil }
                 return VideoPlaylistPlaybackContext(origin: origin, provider: provider)
             }
-            let request = PlayRequest(item: target, startPosition: target.resumePosition ?? 0, playlist: playlist)
+        }
+        if resumePrompt != nil {
+            HandoffDiagnostics.emit(
+                "tap RESUME_PROMPT item=\(target.id) provider=\(target.sourceAccountID ?? "nil")"
+            )
+        } else if let request = playRequest {
             pendingPlaylistOrigin = nil
             HandoffDiagnostics.emit(
                 "tap PLAY trace=\(request.traceID.uuidString.prefix(8)) item=\(target.id) "
                     + "provider=\(target.sourceAccountID ?? "nil")"
             )
-            resumePrompt = nil
-            playRequest = request
         }
     }
 

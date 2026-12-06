@@ -5,6 +5,7 @@ public struct HomePresentationRow: Identifiable, Equatable, Sendable {
     public enum Source: Equatable, Sendable {
         case home(HomeRow)
         case library(HomeLibrarySectionGroup.Row)
+        case releases([UpcomingRelease])
         case liveTV([HomeLiveTVChannel])
     }
 
@@ -21,6 +22,20 @@ public struct HomePresentationRow: Identifiable, Equatable, Sendable {
         supportsBrowsing()
     }
 
+    public var showsHomeMedia: Bool {
+        switch source {
+        case let .home(row):
+            !row.items.isEmpty || (!row.libraries.isEmpty && row.loadingPlaceholderCount == 0)
+        case let .library(row):
+            row.failure == nil && row.issue == nil && !row.section.items.isEmpty
+                && (!row.isLoading || row.collectionCardStyle == .featured)
+        case let .liveTV(channels):
+            !channels.isEmpty
+        case let .releases(releases):
+            !releases.isEmpty
+        }
+    }
+
     /// A loaded-count threshold changes the browse action, not the rail's items or paging.
     public func supportsBrowsing(loadedItemThreshold: Int? = nil) -> Bool {
         switch source {
@@ -33,6 +48,8 @@ public struct HomePresentationRow: Identifiable, Equatable, Sendable {
                 && row.failure == nil && row.issue == nil
         case .liveTV:
             return false
+        case let .releases(releases):
+            return !releases.isEmpty
         }
     }
 
@@ -45,7 +62,7 @@ public struct HomePresentationRow: Identifiable, Equatable, Sendable {
     public static func displayState(
         _ state: LoadState<HomeViewModel.Content>,
         liveTV: HomeLiveTVSnapshot, visibility: HomeLibraryVisibility,
-        upcoming: [UpcomingRelease] = []
+        upcoming: UpcomingHomeReleases = .init([])
     ) -> LoadState<HomeViewModel.Content> {
         if case .empty = state,
            !resolve(rows: [], content: .init(), visibility: visibility, liveTV: liveTV, upcoming: upcoming).isEmpty {
@@ -57,7 +74,7 @@ public struct HomePresentationRow: Identifiable, Equatable, Sendable {
     public static func resolve(
         rows: [HomeRow], content: HomeViewModel.Content, visibility: HomeLibraryVisibility,
         liveTV: HomeLiveTVSnapshot = .empty,
-        upcoming: [UpcomingRelease] = [],
+        upcoming: UpcomingHomeReleases = .init([]),
         presentation: LibraryPresentationSettings = .default,
         showsEmptySectionMessages: Bool = true,
         serverInfo: [String: SourceServerInfo] = [:],
@@ -90,18 +107,13 @@ public struct HomePresentationRow: Identifiable, Equatable, Sendable {
             return Self(choice: choice, source: .home(row))
         }
         var available = rows.filter { $0.kind != .libraries }.compactMap(entry)
-        if !upcoming.isEmpty, let choice = shared.first(where: { $0.id == .global(.comingSoon) }) {
-            available.insert(Self(
-                choice: choice,
-                source: .library(.init(
-                    section: LibrarySection(
-                        id: "comingSoon", title: "Coming Soon", localizedTitle: "Coming Soon",
-                        style: .landscape, items: upcoming.map(\.item), hasMore: true
-                    ),
-                    isLoading: false, failure: nil
-                ))
-            ), at: min(1, available.count))
+        let releaseRows = [(HomeGlobalRow.comingSoon, upcoming.comingSoon), (.upcoming, upcoming.upcoming)]
+        let previews = releaseRows.compactMap { kind, releases -> Self? in
+            guard !releases.isEmpty, let choice = shared.first(where: { $0.id == .global(kind) }) else { return nil }
+            return Self(choice: choice, source: .releases(releases))
         }
+        let afterContinueWatching = available.firstIndex { $0.id == .global(.continueWatching) }.map { $0 + 1 } ?? 0
+        available.insert(contentsOf: previews, at: afterContinueWatching)
         if !liveTV.channels.isEmpty, let choice = shared.first(where: { $0.id == .liveTV }) {
             available.append(Self(choice: choice, source: .liveTV(liveTV.channels)))
         }
@@ -178,6 +190,8 @@ public struct HomePresentationRow: Identifiable, Equatable, Sendable {
             row.definition = definition
             row = row.resolving(home: [
                 .continueWatching: content.continueWatching,
+                .comingSoon: upcoming.comingSoon.map(\.item),
+                .upcoming: upcoming.upcoming.map(\.item),
                 .watchlist: content.watchlist,
                 .recentlyAdded: HomeRecentlyAddedPolicy.items(
                     content.recentlyAddedCandidates ?? content.latest,
@@ -217,7 +231,7 @@ public struct HomePresentationRow: Identifiable, Equatable, Sendable {
                     browseItem = row.browseItem
                     style = row.section.style
                     collectionCardStyle = row.collectionCardStyle
-                case .liveTV: continue
+                case .liveTV, .releases: continue
                 }
             }
             available.removeAll { $0.id == issue.id }
@@ -243,7 +257,7 @@ public struct HomePresentationRow: Identifiable, Equatable, Sendable {
             case var .home(row):
                 row.customTitle = name
                 return Self(choice: choice, source: .home(row))
-            case .liveTV:
+            case .liveTV, .releases:
                 return Self(choice: choice, source: entry.source)
             case let .library(row):
                 var section = row.section.resolvingCollectionCovers(presentation.collectionCoverLayout(

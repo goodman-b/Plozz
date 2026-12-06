@@ -15,8 +15,12 @@ public protocol ShareCatalogReading: Sendable {
     /// Recently-added items (by first-discovery date) for the Home hot path.
     func latest(limit: Int) async -> [MediaItem]
 
+    /// Complete grouped feed for an explicitly sorted or filtered Home row.
+    func latestSnapshot(in libraries: Set<CatalogLibrary>) async throws -> [MediaItem]
+
     /// Indexed search over catalog titles.
     func search(query: String, limit: Int) async -> [MediaItem]
+    func search(query: String, limit: Int, in libraries: [CatalogLibrary]) async -> [MediaItem]
 
     /// One page of movies for the Movies grid.
     func movies(offset: Int, limit: Int) async -> [MediaItem]
@@ -55,6 +59,7 @@ public protocol ShareCatalogReading: Sendable {
     /// season and *logical* episode, so a season container's played state can be
     /// rolled up from its episodes in one pass instead of a query per season.
     func episodeWatchIdentities(seriesKey: String) async -> [(season: Int, logicalKey: String, fileID: String)]
+    func seriesKeys(containingFiles ids: [String]) async -> Set<String>
     func libraryQueryFacets(in library: CatalogLibrary) async throws -> LibraryQueryFacets
     func libraryQueryEpisodes(in library: CatalogLibrary, offset: Int, limit: Int) async throws -> MediaPage
 
@@ -106,6 +111,11 @@ public protocol ShareCatalogReading: Sendable {
 extension ShareCatalogStore: ShareCatalogReading {}
 
 public extension ShareCatalogReading {
+    func search(query: String, limit: Int, in libraries: [CatalogLibrary]) async -> [MediaItem] {
+        let enabled = Set(libraries.map(ShareCatalogID.library))
+        return await search(query: query, limit: limit).filter { $0.libraryID.map(enabled.contains) == true }
+    }
+
     func libraryQueryFacets(in library: CatalogLibrary) async throws -> LibraryQueryFacets { throw AppError.notFound }
     func libraryQueryEpisodes(in library: CatalogLibrary, offset: Int, limit: Int) async throws -> MediaPage { throw AppError.notFound }
     func movies(

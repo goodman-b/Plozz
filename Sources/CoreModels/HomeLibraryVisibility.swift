@@ -1,5 +1,88 @@
 import Foundation
 
+/// Eligibility of supplemental library matches, not a filter on an account's viewing history.
+public struct LibraryMatchScope: Equatable, Sendable {
+    public static let unrestricted = Self(accountIDs: nil, disabledKeys: [])
+
+    private let accountIDs: Set<String>?
+    private let disabledKeys: Set<String>
+
+    public init(accountIDs: Set<String>?, disabledKeys: Set<String>) {
+        self.accountIDs = accountIDs
+        self.disabledKeys = disabledKeys
+    }
+
+    public func disabledLibraryIDs(for accountID: String) -> [String] {
+        let prefix = "\(accountID):"
+        return disabledKeys.compactMap {
+            $0.hasPrefix(prefix) ? String($0.dropFirst(prefix.count)) : nil
+        }.sorted()
+    }
+
+    public func includesAccount(_ accountID: String) -> Bool {
+        accountIDs?.contains(accountID) != false
+    }
+
+    public func allows(accountID: String?, libraryID: String?) -> Bool {
+        guard let accountID else { return self == .unrestricted }
+        guard includesAccount(accountID) else { return false }
+        if let libraryID { return !disabledKeys.contains("\(accountID):\(libraryID)") }
+        // A legacy index or sparse provider reply cannot establish which side of
+        // this account's library boundary the copy belongs to.
+        return !disabledKeys.contains { $0.hasPrefix("\(accountID):") }
+    }
+
+    /// A sparse episode may inherit a verified parent's library, but not a
+    /// different show's library or a grant belonging to another server user.
+    public func allowsPlaybackTarget(_ target: MediaItem, for item: MediaItem) -> Bool {
+        guard let owner = item.sourceAccountID, target.sourceAccountID == owner else { return false }
+        let parentID: String?
+        if target.id == item.id && target.kind == item.kind { parentID = item.id }
+        else if target.kind == .episode && item.kind == .series { parentID = target.seriesID }
+        else if target.kind == .episode && item.kind == .season { parentID = target.seasonID }
+        else { return false }
+        if let parentID, parentID != item.id { return false }
+        return allows(accountID: owner, libraryID: target.libraryID ?? (parentID == item.id ? item.libraryID : nil))
+    }
+
+    /// Validate a live hierarchy response before borrowing identity or library from its parent.
+    public func linkedChild(_ child: MediaItem, of parent: MediaItem) -> MediaItem? {
+        guard let owner = parent.sourceAccountID, child.sourceAccountID.map({ $0 == owner }) != false,
+              child.locallyValidatedPlayableSource, child.scheduledAirDate == nil else { return nil }
+        let parentID: String?
+        switch (parent.kind, child.kind) {
+        case (.series, .season), (.series, .episode):
+            parentID = child.seriesID
+        case (.season, .episode):
+            if let show = parent.seriesID, let other = child.seriesID, show != other { return nil }
+            if let season = parent.seasonNumber, let other = child.seasonNumber, season != other { return nil }
+            parentID = child.seasonID
+        default: return nil
+        }
+        if let parentID, parentID != parent.id { return nil }
+        if let library = parent.libraryID, let other = child.libraryID, library != other { return nil }
+        let library = child.libraryID ?? (parentID == parent.id ? parent.libraryID : nil)
+        guard allows(accountID: owner, libraryID: library) else { return nil }
+        var result = child.taggingSource(owner)
+        result.libraryID = library
+        if parent.kind == .season {
+            result.seriesID = parent.seriesID ?? child.seriesID
+            result.seasonID = parent.id
+            result.seasonNumber = parent.seasonNumber ?? child.seasonNumber
+        } else {
+            result.seriesID = parent.id
+        }
+        return result
+    }
+
+    public func scopedIndex(
+        _ lookup: @escaping @Sendable (MediaItem) -> [MediaSourceRef]
+    ) -> @Sendable (MediaItem) -> [MediaSourceRef] {
+        if self == .unrestricted { return lookup }
+        return { item in lookup(item).filter { allows(accountID: $0.accountID, libraryID: $0.libraryID) } }
+    }
+}
+
 /// A profile's **Home & library display preferences**: how libraries are laid out
 /// on Home, which libraries are available at all, and which rows appear on Home.
 ///
@@ -381,6 +464,7 @@ public struct HomeLibraryVisibility: Codable, Equatable, Sendable {
     // MARK: - Codable (backward compatible)
 
     private enum CodingKeys: String, CodingKey {
+        case hasSeparateReleaseRows
         case mergeLibrariesOnHome
         case disabledKeys
         case explicitlyEnabledKeys
@@ -438,6 +522,18 @@ public struct HomeLibraryVisibility: Codable, Equatable, Sendable {
             ContinueWatchingAction.self, forKey: .continueWatchingAction
         ) ?? .default
         self.rowCustomization = try container.decodeIfPresent(HomeRowCustomization.self, forKey: .rowCustomization)
+        if !container.contains(.hasSeparateReleaseRows) {
+            // The former Coming Soon switch controlled both types of release.
+            if disabledGlobalHomeRows.contains(HomeGlobalRow.comingSoon.rawValue) {
+                disabledGlobalHomeRows.insert(HomeGlobalRow.upcoming.rawValue)
+            }
+            if rowCustomization?.hidden.contains(.global(.comingSoon)) == true {
+                rowCustomization?.hidden.insert(.global(.upcoming))
+            }
+            if let index = rowCustomization?.order.firstIndex(of: .global(.comingSoon)) {
+                rowCustomization?.order.insert(.global(.upcoming), at: index + 1)
+            }
+        }
         self.collectionSections = try container.decodeIfPresent([CollectionSection].self, forKey: .collectionSections) ?? []
         self.mergeNextUpIntoContinueWatching = try container.decodeIfPresent(
             Bool.self, forKey: .mergeNextUpIntoContinueWatching
@@ -458,6 +554,7 @@ public struct HomeLibraryVisibility: Codable, Equatable, Sendable {
 
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(true, forKey: .hasSeparateReleaseRows)
         try container.encode(mergeLibrariesOnHome, forKey: .mergeLibrariesOnHome)
         try container.encode(disabledKeys.sorted(), forKey: .disabledKeys)
         try container.encode(explicitlyEnabledKeys.sorted(), forKey: .explicitlyEnabledKeys)
@@ -503,6 +600,7 @@ public enum ContinueWatchingAction: String, CaseIterable, Codable, Sendable {
 public enum HomeGlobalRow: String, CaseIterable, Codable, Sendable {
     case continueWatching
     case comingSoon
+    case upcoming
     case watchlist
     case recentlyAdded
 
@@ -511,6 +609,8 @@ public enum HomeGlobalRow: String, CaseIterable, Codable, Sendable {
         switch self {
         case .comingSoon:
             return "Coming Soon"
+        case .upcoming:
+            return "Upcoming"
         case .continueWatching:
             return LocalizedStringResource(
                 "homeRow.continueWatching",
@@ -547,7 +647,8 @@ public enum LibraryHomeRowKind: String, CaseIterable, Sendable {
         guard !library.library.isMusic, !library.library.isServerCollectionDirectory,
               !library.isRetiredCollectionShortcut else { return [] }
         var kinds: [Self] = []
-        if library.providerKind.usesMediaBrowserAPI, library.library.kind == .series {
+        if library.library.kind == .series,
+           library.providerKind.usesMediaBrowserAPI || library.providerKind == .mediaShare {
             kinds.append(.nextUp)
         }
         kinds.append(.recentlyAdded)

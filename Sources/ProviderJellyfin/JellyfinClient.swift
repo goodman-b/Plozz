@@ -12,6 +12,7 @@ public struct JellyfinClient: Sendable {
     private let savedBaseURL: URL
     public var baseURL: URL { addressResolver?.current ?? savedBaseURL }
     let addressResolver: ServerAddressResolver?
+    let embyConnectionToken: EmbyConnectionToken?
     public let deviceProfile: JellyfinDeviceProfile
     public let providerKind: ProviderKind
     private let token: String?
@@ -40,6 +41,7 @@ public struct JellyfinClient: Sendable {
         token: String? = nil,
         http: HTTPClient = URLSessionHTTPClient(),
         interactiveHTTP: HTTPClient? = nil,
+        embyConnectionToken: (@Sendable () async throws -> String)? = nil,
         capabilityProfile: JellyfinCapabilityProfile = .detected(),
         serverID: String? = nil,
         alternateURLs: [URL] = [],
@@ -49,24 +51,33 @@ public struct JellyfinClient: Sendable {
         self.playbackRequests = playbackRequests
         self.playbackServerKey = "\(providerKind.rawValue)|\(serverID ?? baseURL.absoluteString)"
         let latch = ReachabilityLatch()
+        let connectionToken = embyConnectionToken.map(EmbyConnectionToken.init)
+        self.embyConnectionToken = connectionToken
         let resolver: ServerAddressResolver?
         if let serverID {
-            resolver = ServerAddressResolver(baseURL: baseURL, alternatives: alternateURLs) { url in
+            resolver = ServerAddressResolver(baseURL: baseURL, alternatives: alternateURLs,
+                                             verifiedCandidatesOnly: connectionToken != nil) { url in
+                if connectionToken != nil, !Self.permitsEmbyConnectCredentials(at: url) { throw AppError.conflict }
                 try await Self.verifyAddress(url, serverID: serverID, http: addressProbe)
             }
         } else {
             resolver = nil
         }
         addressResolver = resolver
-        let routedHTTP: any HTTPClient
-        if let resolver { routedHTTP = ServerAddressHTTPClient(wrapped: http, resolver: resolver) }
-        else { routedHTTP = http }
+        func routed(_ transport: any HTTPClient) -> any HTTPClient {
+            let routed: any HTTPClient
+            if let resolver { routed = ServerAddressHTTPClient(wrapped: transport, resolver: resolver) }
+            else { routed = transport }
+            guard let connectionToken else { return routed }
+            // Resolve the grant first so an address edit during exchange cannot reuse an old route.
+            return EmbyConnectionHTTPClient(transport: routed, device: deviceProfile, token: connectionToken)
+        }
         // Wrap the transport(s) so the FIRST successful request against this
         // server latches reachability. `connectionLocality` reads that latch to
         // avoid reporting a saved-but-now-unreachable LAN server as `.local`
         // (which would wrongly win best-source selection over a reachable remote
         // twin). Mirrors Plex's resolver-confirmed reachability. (r7-jf-locality)
-        let observedHTTP = ReachabilityObservingHTTPClient(wrapped: routedHTTP, latch: latch)
+        let observedHTTP = ReachabilityObservingHTTPClient(wrapped: routed(http), latch: latch)
         self.savedBaseURL = baseURL
         self.deviceProfile = deviceProfile
         self.providerKind = providerKind
@@ -80,10 +91,7 @@ public struct JellyfinClient: Sendable {
         // opted into explicitly by the provider (see AppState), which passes a
         // real `plozzInteractive` client.
         self.interactiveHTTP = interactiveHTTP.map { transport in
-            let routed: any HTTPClient
-            if let resolver { routed = ServerAddressHTTPClient(wrapped: transport, resolver: resolver) }
-            else { routed = transport }
-            return ReachabilityObservingHTTPClient(wrapped: routed, latch: latch)
+            ReachabilityObservingHTTPClient(wrapped: routed(transport), latch: latch)
         } ?? observedHTTP
         self.capabilityProfile = capabilityProfile
     }
@@ -101,6 +109,7 @@ public struct JellyfinClient: Sendable {
         interactiveHTTP: HTTPClient,
         capabilityProfile: JellyfinCapabilityProfile,
         addressResolver: ServerAddressResolver?,
+        embyConnectionToken: EmbyConnectionToken?,
         playbackRequests: PlaybackInfoRequestCoordinator,
         playbackServerKey: String
     ) {
@@ -108,6 +117,7 @@ public struct JellyfinClient: Sendable {
         self.playbackServerKey = playbackServerKey
         self.savedBaseURL = baseURL
         self.addressResolver = addressResolver
+        self.embyConnectionToken = embyConnectionToken
         self.deviceProfile = deviceProfile
         self.providerKind = providerKind
         self.token = token
@@ -126,6 +136,12 @@ public struct JellyfinClient: Sendable {
     public var hasConfirmedReachableConnection: Bool {
         if let addressResolver { return addressResolver.confirmed != nil }
         return reachability.isConfirmed
+    }
+
+    public static func permitsEmbyConnectCredentials(at url: URL) -> Bool {
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false), parts.host?.isEmpty == false,
+              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil else { return false }
+        return parts.scheme == "https" || (parts.scheme == "http" && SourceLocalityClassifier.classify(url: url) == .local)
     }
 
     public static func verifyAddress(
@@ -154,6 +170,7 @@ public struct JellyfinClient: Sendable {
             interactiveHTTP: interactiveHTTP,
             capabilityProfile: capabilityProfile,
             addressResolver: addressResolver,
+            embyConnectionToken: embyConnectionToken,
             playbackRequests: playbackRequests,
             playbackServerKey: playbackServerKey
         )
@@ -332,7 +349,8 @@ public struct JellyfinClient: Sendable {
         let endpoint = Endpoint(
             path: "/Users/\(userID)/Views",
             queryItems: [URLQueryItem(name: "IncludeExternalContent", value: "false")],
-            headers: authHeaders
+            headers: authHeaders,
+            allowsRequestCoalescing: true
         )
         return try await userViewRequests.run(key: userID) {
             try await http.decode(UserViewsResponse.self, from: endpoint, baseURL: baseURL).Items
@@ -340,8 +358,9 @@ public struct JellyfinClient: Sendable {
     }
 
     func resumeItems(userID: String, limit: Int, parentID: String? = nil) async throws -> [BaseItemDto] {
+        let items: [BaseItemDto]
         if limit == Int.max {
-            return try await exhaustiveItems { startIndex, pageSize in
+            items = try await exhaustiveItems { startIndex, pageSize in
                 return try await resumeItemsPage(
                     userID: userID,
                     startIndex: startIndex,
@@ -349,13 +368,16 @@ public struct JellyfinClient: Sendable {
                     parentID: parentID
                 )
             }
+        } else {
+            items = try await resumeItemsPage(
+                userID: userID,
+                startIndex: nil,
+                limit: limit,
+                parentID: parentID
+            ).Items
         }
-        return try await resumeItemsPage(
-            userID: userID,
-            startIndex: nil,
-            limit: limit,
-            parentID: parentID
-        ).Items
+        // Keep pagination in raw server offsets before removing linear channels.
+        return items.filter { $0.Type != "TvChannel" }
     }
 
     private func resumeItemsPage(
@@ -379,7 +401,8 @@ public struct JellyfinClient: Sendable {
         let endpoint = Endpoint(
             path: "/Users/\(userID)/Items/Resume",
             queryItems: queryItems,
-            headers: authHeaders
+            headers: authHeaders,
+            allowsRequestCoalescing: true
         )
         return try await HTTPResponseDiagnostics.$route.withValue(.resumeItems) {
             try await http.decode(ItemsResponse.self, from: endpoint, baseURL: baseURL)
@@ -402,8 +425,8 @@ public struct JellyfinClient: Sendable {
     func nextUpItems(
         userID: String, limit: Int, parentID: String? = nil, seriesID: String? = nil
     ) async throws -> [BaseItemDto] {
-        if limit == Int.max {
-            return try await exhaustiveItems { startIndex, pageSize in
+        if limit > 100 {
+            return try await exhaustiveItems(limit: limit) { startIndex, pageSize in
                 return try await nextUpItemsPage(
                     userID: userID,
                     startIndex: startIndex,
@@ -450,7 +473,8 @@ public struct JellyfinClient: Sendable {
         let endpoint = Endpoint(
             path: "/Shows/NextUp",
             queryItems: queryItems,
-            headers: authHeaders
+            headers: authHeaders,
+            allowsRequestCoalescing: true
         )
         return try await HTTPResponseDiagnostics.$route.withValue(.nextUp) {
             try await http.decode(ItemsResponse.self, from: endpoint, baseURL: baseURL)
@@ -463,6 +487,7 @@ public struct JellyfinClient: Sendable {
     /// Duplicate/non-advancing pages fail closed instead of hanging or presenting
     /// a silently truncated "unlimited" row.
     private func exhaustiveItems(
+        limit: Int = .max,
         page: (Int, Int) async throws -> ItemsResponse
     ) async throws -> [BaseItemDto] {
         let pageSize = 100
@@ -473,8 +498,9 @@ public struct JellyfinClient: Sendable {
 
         while true {
             try Task.checkCancellation()
-            let response = try await page(startIndex, pageSize)
-            guard response.Items.count <= pageSize else {
+            let requestedCount = min(pageSize, limit - collected.count)
+            let response = try await page(startIndex, requestedCount)
+            guard response.Items.count <= requestedCount else {
                 throw AppError.invalidResponse
             }
             if let total = response.TotalRecordCount {
@@ -509,6 +535,7 @@ public struct JellyfinClient: Sendable {
                 }
             }
 
+            if collected.count == limit { return collected }
             let (nextStart, overflow) = startIndex.addingReportingOverflow(response.Items.count)
             guard !overflow, nextStart > startIndex else {
                 throw AppError.invalidResponse
@@ -649,6 +676,19 @@ public struct JellyfinClient: Sendable {
         return try await http.decode(BaseItemDto.self, from: endpoint, baseURL: baseURL)
     }
 
+    private static let latestVideoTypes = ["Movie", "Series", "Season", "Episode", "Video"]
+
+    func latestCandidateCount(userID: String, parentID: String?, videoOnly: Bool) async throws -> Int {
+        let response = try await items(
+            userID: userID, parentID: parentID, includeItemTypes: videoOnly ? Self.latestVideoTypes : [],
+            recursive: true, startIndex: 0, limit: 1, sort: .default
+        )
+        guard response.Items.count <= 1, let count = response.TotalRecordCount, count >= response.Items.count else {
+            throw AppError.invalidResponse
+        }
+        return count
+    }
+
     func latestItems(
         userID: String, limit: Int, parentID: String? = nil, videoOnly: Bool = false
     ) async throws -> [BaseItemDto] {
@@ -660,16 +700,15 @@ public struct JellyfinClient: Sendable {
             queryItems.append(URLQueryItem(name: "ParentId", value: parentID))
         }
         if videoOnly {
-            queryItems.append(URLQueryItem(name: "IncludeItemTypes", value: "Movie,Series,Season,Episode,Video"))
+            queryItems.append(URLQueryItem(name: "IncludeItemTypes", value: Self.latestVideoTypes.joined(separator: ",")))
         }
         let endpoint = Endpoint(
             path: "/Users/\(userID)/Items/Latest",
             queryItems: queryItems,
-            headers: authHeaders
+            headers: authHeaders,
+            allowsRequestCoalescing: true
         )
-        // /Items/Latest returns a bare array, not an Items envelope.
-        let items: [BaseItemDto] = try await http.decode([BaseItemDto].self, from: endpoint, baseURL: baseURL)
-        return items
+        return try await http.decode([BaseItemDto].self, from: endpoint, baseURL: baseURL)
     }
 
     func movieRecommendations(userID: String, parentID: String, limit: Int) async throws -> [MovieRecommendationDto] {
@@ -745,7 +784,9 @@ public struct JellyfinClient: Sendable {
                 // people and media sources.
                 URLQueryItem(name: "ImageTypeLimit", value: "4")
             ],
-            headers: authHeaders
+            headers: authHeaders,
+            // Reset arbitration also uses this read; it must not join an older response.
+            allowsRequestCoalescing: false
         )
         return try await HTTPResponseDiagnostics.$route.withValue(.itemDetail) {
             try await interactiveHTTP.decode(BaseItemDto.self, from: endpoint, baseURL: baseURL)
@@ -816,6 +857,36 @@ public struct JellyfinClient: Sendable {
                     name: "SortBy",
                     value: "ParentIndexNumber,IndexNumber,SortName"
                 ),
+                URLQueryItem(name: "Fields", value: "Overview,MediaStreams,MediaSources,Genres")
+            ],
+            headers: authHeaders
+        )
+        return try await http.decode(ItemsResponse.self, from: endpoint, baseURL: baseURL).Items
+    }
+
+    func firstSeasonEpisode(userID: String, seriesID: String) async throws -> BaseItemDto? {
+        let endpoint = Endpoint(
+            path: "/Shows/\(seriesID)/Episodes",
+            queryItems: [
+                URLQueryItem(name: "UserId", value: userID),
+                URLQueryItem(name: "Season", value: "1"),
+                URLQueryItem(name: "IsMissing", value: "false"),
+                URLQueryItem(name: "Limit", value: "1"),
+                URLQueryItem(name: "EnableImages", value: "false"),
+                URLQueryItem(name: "EnableUserData", value: "false")
+            ],
+            headers: authHeaders, allowsRequestCoalescing: true
+        )
+        return try await http.decode(ItemsResponse.self, from: endpoint, baseURL: baseURL).Items.first
+    }
+
+    func episodes(userID: String, seriesID: String, seasonID: String) async throws -> [BaseItemDto] {
+        let endpoint = Endpoint(
+            path: "/Shows/\(seriesID)/Episodes",
+            queryItems: [
+                URLQueryItem(name: "UserId", value: userID),
+                URLQueryItem(name: "SeasonId", value: seasonID),
+                URLQueryItem(name: "IsMissing", value: "false"),
                 URLQueryItem(name: "Fields", value: "Overview,MediaStreams,MediaSources,Genres")
             ],
             headers: authHeaders
@@ -897,7 +968,7 @@ public struct JellyfinClient: Sendable {
     /// (folders/collections) it falls back to direct, non-recursive children.
     func items(
         userID: String,
-        parentID: String,
+        parentID: String?,
         includeItemTypes: [String],
         recursive: Bool,
         startIndex: Int,
@@ -908,7 +979,6 @@ public struct JellyfinClient: Sendable {
         useServerCollections: Bool = false
     ) async throws -> ItemsResponse {
         var queryItems = [
-            URLQueryItem(name: "ParentId", value: parentID),
             URLQueryItem(name: "StartIndex", value: String(startIndex)),
             URLQueryItem(name: "Limit", value: String(limit)),
             URLQueryItem(name: "SortBy", value: try sort.field == .lastPlayed && includeItemTypes == ["Series"]
@@ -921,6 +991,7 @@ public struct JellyfinClient: Sendable {
             URLQueryItem(name: "ImageTypeLimit", value: "1"),
             URLQueryItem(name: "EnableTotalRecordCount", value: "true")
         ]
+        if let parentID { queryItems.append(URLQueryItem(name: "ParentId", value: parentID)) }
         if recursive {
             queryItems.append(URLQueryItem(name: "Recursive", value: "true"))
         }
@@ -931,7 +1002,10 @@ public struct JellyfinClient: Sendable {
         if !useServerCollections {
             queryItems.append(collectionGroupingDisabled)
         }
-        let endpoint = Endpoint(path: "/Users/\(userID)/Items", queryItems: queryItems, headers: authHeaders)
+        let endpoint = Endpoint(
+            path: "/Users/\(userID)/Items", queryItems: queryItems, headers: authHeaders,
+            allowsRequestCoalescing: true
+        )
         return try await http.decode(ItemsResponse.self, from: endpoint, baseURL: baseURL)
     }
 
@@ -956,25 +1030,64 @@ public struct JellyfinClient: Sendable {
         return query
     }
 
-    func libraryFacets(userID: String, parentID: String, includeItemTypes: [String]) async throws -> LibraryQueryFacets {
-        // Filters2 returns genre objects and omits years; Filters supplies both named facets.
+    func libraryFacets(
+        userID: String, parentID: String, includeItemTypes: [String], recursive: Bool
+    ) async throws -> LibraryQueryFacets {
+        var scope = [URLQueryItem(name: "UserId", value: userID), .init(name: "ParentId", value: parentID)]
+        if !includeItemTypes.isEmpty {
+            scope.append(.init(name: "IncludeItemTypes", value: includeItemTypes.joined(separator: ",")))
+        }
+        if providerKind == .emby {
+            let query = scope + [.init(name: "Recursive", value: recursive ? "true" : "false")]
+            async let genres = embyFacetNames(path: "/Genres", query: query)
+            async let years = embyFacetNames(path: "/Years", query: query)
+            return try await LibraryQueryFacets(genres: genres, years: years.map {
+                guard let year = Int($0) else { throw AppError.invalidResponse }
+                return year
+            })
+        }
+
+        // Jellyfin's Filters2 omits years; Filters supplies both facets.
         struct Response: Decodable {
             let Genres: [String]?
             let Years: [Int]?
         }
         let response = try await http.decode(
             Response.self,
-            from: Endpoint(
-                path: "/Items/Filters",
-                queryItems: [
-                    .init(name: "UserId", value: userID), .init(name: "ParentId", value: parentID),
-                    .init(name: "IncludeItemTypes", value: includeItemTypes.joined(separator: ","))
-                ],
-                headers: authHeaders
-            ),
+            from: Endpoint(path: "/Items/Filters", queryItems: scope, headers: authHeaders),
             baseURL: baseURL
         )
         return LibraryQueryFacets(genres: response.Genres ?? [], years: response.Years ?? [])
+    }
+
+    private func embyFacetNames(path: String, query: [URLQueryItem]) async throws -> [String] {
+        struct Response: Decodable {
+            struct Item: Decodable { let Name: String }
+            let Items: [Item]
+        }
+        let response = try await http.decode(
+            Response.self, from: Endpoint(path: path, queryItems: query, headers: authHeaders), baseURL: baseURL
+        )
+        return response.Items.map(\.Name)
+    }
+
+    /// Existence needs one identity, not sorted card metadata or artwork.
+    func collectionDirectoryHasItems(userID: String, libraryID: String?) async throws -> ItemsResponse {
+        let endpoint = Endpoint(
+            path: "/Users/\(userID)/Items",
+            queryItems: [
+                URLQueryItem(name: "IncludeItemTypes", value: "BoxSet"),
+                URLQueryItem(name: "Recursive", value: "true"),
+                URLQueryItem(name: "StartIndex", value: "0"),
+                URLQueryItem(name: "Limit", value: "1"),
+                URLQueryItem(name: "EnableImages", value: "false"),
+                URLQueryItem(name: "EnableTotalRecordCount", value: "true")
+            ] + (libraryID.map { [URLQueryItem(name: "ParentId", value: $0)] } ?? []),
+            headers: authHeaders
+        )
+        return try await HTTPResponseDiagnostics.$route.withValue(.collectionCandidates) {
+            try await readCollectionPage(endpoint)
+        }
     }
 
     /// Match the native client: the server decides whether ParentId scopes BoxSets.
@@ -1107,6 +1220,7 @@ public struct JellyfinClient: Sendable {
         switch field {
         case .name: return "SortName"
         case .dateAdded: return "DateCreated"
+        case .lastEpisodeDateAdded: return "DateLastContentAdded"
         case .releaseDate: return "PremiereDate"
         case .communityRating: return "CommunityRating"
         case .runtime: return "Runtime"
@@ -1175,24 +1289,26 @@ public struct JellyfinClient: Sendable {
 
     var canRequestHEVC: Bool { capabilityProfile.canRequestHEVC }
 
-    /// Explicit source discovery. GET can trigger server-side probing; it is not
-    /// a passive metadata read. Its PlaySessionId is not an encoding lease.
+    /// Explicit source discovery can trigger server-side probing. Its PlaySessionId is not an encoding lease.
     func playbackSourceInventory(userID: String, itemID: String) async throws -> PlaybackInfoResponse {
+        let endpoint = Endpoint(
+            method: providerKind == .emby ? .post : .get,
+            path: "/Items/\(itemID)/PlaybackInfo",
+            queryItems: [URLQueryItem(name: "UserId", value: userID)],
+            headers: authHeaders,
+            allowsAutomaticAddressRetry: false
+        )
+        // Emby 4.11 treats a bodyless request as playback negotiation, not inventory.
+        let request = providerKind == .emby
+            ? try endpoint.jsonBody(["IsPlayback": false, "AutoOpenLiveStream": false])
+            : endpoint
         let result = try await HTTPResponseDiagnostics.$route.withValue(.playbackInventory) {
-            try await playbackRequests.run(
+            try await playbackRequests.inventory(
                 server: playbackServerKey,
-                inventoryKey: .init(scope: inventoryScope, userID: userID, itemID: itemID)
+                key: .init(scope: inventoryScope, userID: userID, itemID: itemID),
+                retryRateLimit: request.method == .get
             ) {
-                try await interactiveHTTP.decode(
-                    PlaybackInfoResponse.self,
-                    from: Endpoint(
-                        path: "/Items/\(itemID)/PlaybackInfo",
-                        queryItems: [URLQueryItem(name: "UserId", value: userID)],
-                        headers: authHeaders,
-                        allowsAutomaticAddressRetry: false
-                    ),
-                    baseURL: baseURL
-                )
+                try await interactiveHTTP.decode(PlaybackInfoResponse.self, from: request, baseURL: baseURL)
             }
         }
         try Task.checkCancellation()

@@ -5,7 +5,7 @@
 The companion engine fork (`goodman-b/AetherEngine`, branch `atmos-activator-all-beds`) is
 **retired as of the 2026-11-16 upstream sync**: both of its substantive commits (the activator
 fix, cherry-picked as `66352e32`, and the manifest trait flip) are upstream in the current pin
-`055860a0` (the 7.66/7.67 integration line), so the engine is a plain upstream URL dependency
+`c38fab9d` (the 7.78.0 integration line), so the engine is a plain upstream URL dependency
 again.
 
 ## What this branch changes

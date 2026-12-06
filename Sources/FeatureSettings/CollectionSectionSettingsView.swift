@@ -42,12 +42,25 @@ struct CollectionSectionSettingsView: View {
     @State private var preferencesSaveFailed = false
     #if os(tvOS)
     @State private var exitConfirmation = SettingsPageBackConfirmation()
+    @Environment(HeroSettingsModel.self) private var hero: HeroSettingsModel?
     #endif
     @FocusState private var isNameFocused: Bool
     @Environment(CardStyleSettingsModel.self) private var cards
     @Environment(\.homeContentSnapshot) private var homeSnapshot
     @Environment(\.locale) private var locale
     @SettingsPageDismiss private var dismiss
+
+    private var usesShowcase: Bool {
+        #if os(tvOS)
+        hero?.settings.followsFocus == true
+        #else
+        false
+        #endif
+    }
+
+    private var presentedCardStyle: CollectionSection.CardStyle {
+        usesShowcase ? draft.cardStyle.showcaseStyle : draft.cardStyle
+    }
 
     init(
         section: CollectionSection, isNew: Bool = false,
@@ -71,12 +84,13 @@ struct CollectionSectionSettingsView: View {
         let disabledLibraries: Set<String>
         let profile: ObjectIdentifier
         let retry: Int
+        let expandsRecentShelf: Bool
         var query: HomeContentQuery
 
         func sharesContent(with other: Self) -> Bool {
             sources == other.sources && credentials == other.credentials
                 && disabledLibraries == other.disabledLibraries && profile == other.profile && retry == other.retry
-                && (!sources.contains { $0.home == .recentlyAdded } || query.isDefault == other.query.isDefault)
+                && expandsRecentShelf == other.expandsRecentShelf
         }
     }
 
@@ -88,7 +102,9 @@ struct CollectionSectionSettingsView: View {
                  $0.provider.session.userID, $0.plexHomeUserID ?? ""]
             },
             disabledLibraries: visibility.visibility.disabledKeys,
-            profile: ObjectIdentifier(visibility), retry: retry, query: draft.query
+            profile: ObjectIdentifier(visibility), retry: retry,
+            expandsRecentShelf: !draft.query.isDefault && draft.sources.contains { $0.expandsForSavedQuery(in: accounts) },
+            query: draft.query
         )
     }
 
@@ -132,9 +148,12 @@ struct CollectionSectionSettingsView: View {
                     HomeContentFilterOptions(query: $draft.query)
                 }
                 .accessibilityIdentifier("collection-section-filter")
-                SettingsMenuRow(title: "Layout", value: Text(draft.cardStyle.title), minimumContentHeight: 44) {
-                    Picker("Layout", selection: $draft.cardStyle) {
-                        ForEach(CollectionSection.CardStyle.allCases, id: \.self) { style in
+                SettingsMenuRow(title: "Layout", value: Text(presentedCardStyle.title), minimumContentHeight: 44) {
+                    Picker("Layout", selection: Binding(
+                        get: { presentedCardStyle },
+                        set: { if $0 != presentedCardStyle { draft.cardStyle = $0 } }
+                    )) {
+                        ForEach(CollectionSection.CardStyle.allCases.filter { !usesShowcase || $0 != .featured }, id: \.self) { style in
                             Text(style.title).tag(style)
                         }
                     }
@@ -207,7 +226,7 @@ struct CollectionSectionSettingsView: View {
                 libraries: libraries, accounts: accounts, allowsEmpty: isNew
             )
         }
-        .task(id: request) { await loadPreview() }
+        .task(id: request) { [request] in await loadPreview(request) }
         .environment(\.plozzCardCaptionView, .home)
         .environment(\.plozzCardCaptionSettings, cards.captions)
         .environment(\.plozzArtworkSettings, cards.artwork)
@@ -320,7 +339,8 @@ struct CollectionSectionSettingsView: View {
         case let .loaded(items):
             HomeRowPreviewView(
                 title: draft.localizedTitle.map(Text.init) ?? Text(verbatim: draft.title),
-                items: items, style: draft.cardStyle, spoilers: spoilerSettings, hasMore: previewHasMore
+                items: items, style: presentedCardStyle, spoilers: spoilerSettings,
+                hasMore: previewHasMore, isShowcase: usesShowcase
             )
             #if !os(tvOS)
             .padding(.horizontal, -24)
@@ -329,8 +349,8 @@ struct CollectionSectionSettingsView: View {
         }
     }
 
-    private func loadPreview() async {
-        let requested = request
+    private func loadPreview(_ requested: PreviewRequest) async {
+        guard !Task.isCancelled, request == requested else { return }
         loadedRequest = requested
         preview = .loading
         previewFailure = nil
@@ -398,10 +418,11 @@ struct CollectionSectionSettingsView: View {
                 preview = items.isEmpty ? .empty : .loaded(items)
             }
         } catch {
-            guard !Task.isCancelled, !(error is CancellationError),
-                  request == requested, (error as? AppError) != .cancelled else { return }
-            preview = .failed((error as? AppError) ?? .invalidResponse)
-            PlozzLog.app.error("Could not load collection section preview")
+            guard !Task.isCancelled, request == requested else { return }
+            // A provider can cancel without SwiftUI replacing this task.
+            let failure = error is CancellationError ? AppError.cancelled : (error as? AppError) ?? .invalidResponse
+            preview = .failed(failure)
+            if failure != .cancelled { PlozzLog.app.error("Could not load collection section preview") }
         }
     }
 }

@@ -29,7 +29,11 @@ public final class IPTVProvider: MediaProvider, CapabilityReporting, MediaSortFi
         self.guideLoader = guideLoader
         self.guideIndex = guideIndex
         session = context.session
-        client = try IPTVClient(credential: credential, directory: cacheDirectory, configuration: configuration)
+        client = try IPTVClient(
+            credential: credential, directory: cacheDirectory, configuration: configuration,
+            liveFormatPreference: credential.mode == .xtream
+                ? .init(accountID: local.accountID, profileID: local.profileID) : nil
+        )
         watch = LocalMediaWatchStore(localMediaContext: local, durableStore: durableStore)
         playback = IPTVPlaybackSessions(client: client, configuration: configuration)
         LiveTVSourceDiagnostics.shared.record(
@@ -316,11 +320,12 @@ public final class IPTVProvider: MediaProvider, CapabilityReporting, MediaSortFi
             .guideFetch, provider: .iptv, metrics: .init(items: channelIDs.count)
         )
         let metrics = performance == nil ? nil : IPTVPerformanceMetrics()
-        let diagnostics = IPTVGuideDiagnostics(credential: await client.credential, channels: channelIDs.count)
+        let diagnostics = IPTVGuideDiagnostics(credential: client.credential, channels: channelIDs.count)
         do {
             let programmes = try await IPTVHTTP.$performanceMetrics.withValue(metrics) {
                 try await retrieveGuide(channelIDs: channelIDs, from: from, to: to, diagnostics: diagnostics)
             }
+            try Task.checkCancellation()
             diagnostics.finish(rows: programmes.count)
             let counts = metrics?.snapshot
             performance?.finish(
@@ -343,7 +348,7 @@ public final class IPTVProvider: MediaProvider, CapabilityReporting, MediaSortFi
     private func retrieveGuide(
         channelIDs: [String], from: Date, to: Date, diagnostics: IPTVGuideDiagnostics
     ) async throws -> [ServerLiveTVProgramme] {
-        let credential = await client.credential
+        let credential = client.credential
         guard credential.mode == .xtream, credential.explicitGuideURLs.isEmpty else {
             return try await xmlTVGuide(channelIDs: channelIDs, from: from, to: to, diagnostics: diagnostics)
         }
@@ -351,7 +356,7 @@ public final class IPTVProvider: MediaProvider, CapabilityReporting, MediaSortFi
         guard let lineup = try await client.savedGuideLineup() else { return [] }
         var seen = Set<String>()
         let requestedIDs = channelIDs.filter { seen.insert($0).inserted }
-        let guided = requestedIDs.compactMap { lineup.guided[$0] }
+        let guided = requestedIDs.compactMap { lineup.byID[$0] }.filter(\.hasGuideID)
         let saved = try await indexedGuide(channels: guided, lineup: lineup, from: from, to: to, diagnostics: diagnostics)
         var batch = saved ?? []
         if saved == nil, !(try await client.isBatchGuideUnavailable()) {
@@ -418,10 +423,10 @@ public final class IPTVProvider: MediaProvider, CapabilityReporting, MediaSortFi
         do {
             guard let rows = try await guideIndex.cachedProgrammes(
                 url: url, channels: channels, from: from, to: to, trustsGuideIDs: true,
-                catalogRevision: lineup.revision, catalog: { Array(lineup.guided.values) }
+                catalogRevision: lineup.revision, pinnedCatalog: { lineup.ordered.filter(\.hasGuideID) }
             ) else { return nil }
             try Task.checkCancellation()
-            guard lineup.revision == (try await client.guideCatalogRevision()) else { return nil }
+            guard try await client.isCurrentGuideLineup(lineup) else { return nil }
             let request = IPTVGuideDiagnostics.Request()
             request.reusedIndex()
             diagnostics.record(request, endpoint: .xmltv, rows: rows.count)
@@ -440,12 +445,11 @@ public final class IPTVProvider: MediaProvider, CapabilityReporting, MediaSortFi
         guard !channelIDs.isEmpty || usesPerChannelLiveTVGuide else { return [] }
         let urls = try await client.guideURLs()
         guard !urls.isEmpty else { return [] }
-        let indexedCatalog = guideIndex == nil ? nil : try await client.guideChannels()
+        let indexedCatalog = guideIndex == nil ? nil : try await client.guideLineup()
         var channels: [IPTVGuideChannel] = []
         if let indexedCatalog {
-            let byID = Dictionary(uniqueKeysWithValues: indexedCatalog.map { ($0.id, $0) })
             channels = try channelIDs.map {
-                guard let channel = byID[$0] else { throw AppError.notFound }
+                guard let channel = indexedCatalog.byID[$0] else { throw AppError.notFound }
                 return channel
             }
         } else {
@@ -460,7 +464,7 @@ public final class IPTVProvider: MediaProvider, CapabilityReporting, MediaSortFi
         var result: [ServerLiveTVProgramme] = []
         var covered = Set<String>()
         var successfulURLs = Set<URL>()
-        let credential = await client.credential
+        let credential = client.credential
         let canRecoverMissingGuide = credential.mode == .xtream && !credential.explicitGuideURLs.isEmpty
         var missingGuide = false
         var firstFailure: (any Error)?
@@ -508,6 +512,11 @@ public final class IPTVProvider: MediaProvider, CapabilityReporting, MediaSortFi
                 firstFailure = AppError.notFound
             }
         }
+        // Neither a complete nor a partial XMLTV answer may publish rows from a superseded lineup.
+        if !usesPerChannelLiveTVGuide, !result.isEmpty, let indexedCatalog,
+           !(try await client.guideLineupStillMatches(indexedCatalog)) {
+            throw CancellationError()
+        }
         if let firstFailure {
             guard !result.isEmpty else { throw firstFailure }
             throw ServerLiveTVPartialGuideError(programmes: result, failure: firstFailure)
@@ -539,7 +548,7 @@ public final class IPTVProvider: MediaProvider, CapabilityReporting, MediaSortFi
 
     private func loadXMLTVGuide(
         url: URL, channels: [IPTVGuideChannel], from: Date, to: Date,
-        loader: IPTVGuideLoader?, catalog: [IPTVGuideChannel]?, diagnostics: IPTVGuideDiagnostics
+        loader: IPTVGuideLoader?, catalog: IPTVClient.SavedGuideLineup?, diagnostics: IPTVGuideDiagnostics
     ) async throws -> [ServerLiveTVProgramme] {
         try Task.checkCancellation()
         let request = IPTVGuideDiagnostics.Request()
@@ -548,7 +557,8 @@ public final class IPTVProvider: MediaProvider, CapabilityReporting, MediaSortFi
                 if let guideIndex, let catalog {
                     return try await guideIndex.programmes(
                         url: url, channels: channels, from: from, to: to,
-                        trustsGuideIDs: usesPerChannelLiveTVGuide, catalog: { catalog },
+                        trustsGuideIDs: usesPerChannelLiveTVGuide, catalogRevision: catalog.revision,
+                        pinnedCatalog: { catalog.ordered },
                         download: { [client] previous in
                             let response = try await client.guideResponse(from: url, previous: previous)
                             request.parsing()
@@ -574,12 +584,16 @@ public final class IPTVProvider: MediaProvider, CapabilityReporting, MediaSortFi
         }
     }
 
-    public struct IPTVGuideChannel: Sendable {
+    public struct IPTVGuideChannel: Equatable, Sendable {
         public let id: String
         public let name: String
         public let guideID: String?
         public let guideName: String?
         public let country: String?
+
+        fileprivate var hasGuideID: Bool {
+            guideID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        }
 
         public init(id: String, name: String, guideID: String?, guideName: String? = nil, country: String? = nil) {
             self.id = id
@@ -601,6 +615,16 @@ public final class IPTVProvider: MediaProvider, CapabilityReporting, MediaSortFi
         return IPTVLiveLease(locator: locator, sessions: playback)
     }
 
+    public func warmLiveTVConnection() async {
+        await playback.warmConnection()
+    }
+
+    #if DEBUG
+    var hasSharedPlaybackHTTPForTesting: Bool {
+        get async { await playback.hasSharedPlaybackHTTPForTesting }
+    }
+    #endif
+
     public func teardown() async {
         await guideIndex?.cancel()
         await client.cancel()
@@ -615,7 +639,7 @@ public final class IPTVProvider: MediaProvider, CapabilityReporting, MediaSortFi
             resource: AuthenticatedHTTPResource(pathBase: .configuredBaseURL, path: "iptv/" + session),
             playSessionID: session
         )
-        try await playback.register(locator, isLive: record.isLive)
+        try await playback.register(locator, isLive: record.isLive, record: record)
         return locator
     }
 
@@ -666,6 +690,9 @@ private struct IPTVLiveLease: LiveTVStreamLease {
     let sessions: IPTVPlaybackSessions
     var playbackSource: PlaybackSource { .authenticatedHTTP(locator) }
     func report(_ update: LiveTVPlaybackUpdate) async {}
+    func preconnectIfSupported() async {
+        if let id = locator.playSessionID { await sessions.preconnect(id) }
+    }
     func close() async {
         if let id = locator.playSessionID { await sessions.close(id) }
     }
@@ -679,25 +706,125 @@ private actor IPTVPlaybackSessions {
     private struct Entry {
         let locator: AuthenticatedHTTPPlaybackLocator
         let isLive: Bool
+        var record: IPTVRecord?
         var pending: Task<Delivery, Error>?
         var delivery: Delivery?
         var started = false
     }
     private let client: IPTVClient
     private let configuration: URLSessionConfiguration?
+    /// Per-account pooled playback HTTP client so channel switches reuse DNS, TCP sockets,
+    /// and TLS session tickets on the same IPTV origin without sharing state across accounts.
+    private var sharedPlaybackHTTP: IPTVHTTP?
+    private var lastWarmedAt: TimeInterval?
+    private var warmupTask: Task<Void, Never>?
+    private var warmupID: UUID?
+    private var warmupWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    private var isClosed = false
     private var entries: [String: Entry] = [:]
+
+    #if DEBUG
+    var hasSharedPlaybackHTTPForTesting: Bool { sharedPlaybackHTTP != nil }
+    #endif
 
     init(client: IPTVClient, configuration: URLSessionConfiguration?) {
         self.client = client
         self.configuration = configuration
     }
 
-    func register(_ locator: AuthenticatedHTTPPlaybackLocator, isLive: Bool) throws {
+    private func playbackHTTP(sensitiveValues: [String]) -> IPTVHTTP {
+        if let sharedPlaybackHTTP { return sharedPlaybackHTTP }
+        let http = IPTVHTTP(
+            configuration: configuration, resourceTimeout: 86_400,
+            sensitiveValues: sensitiveValues, redirectScope: .playback
+        )
+        sharedPlaybackHTTP = http
+        return http
+    }
+
+    /// Probes configured IPTV server origins in parallel (0 stream slots) on bare origins without
+    /// credentials or redirects to rank by RTT, keep the fastest healthy server's TCP/TLS
+    /// connection warm, and pre-authenticate account-based providers before the first channel tune.
+    func warmConnection() async {
+        guard !isClosed, !Task.isCancelled else { return }
+        if warmupTask == nil {
+            guard !entries.values.contains(where: { $0.isLive }) else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            if let lastWarmedAt, now - lastWarmedAt < 30 { return }
+            let credential = client.credential
+            let hasAlternates = !credential.alternateAddresses.isEmpty
+            guard credential.mode == .xtream || (credential.mode == .playlist && hasAlternates) else { return }
+            let pooledHTTP = playbackHTTP(sensitiveValues: [credential.password])
+            let id = UUID()
+            warmupID = id
+            warmupTask = Task { [client, pooledHTTP, credential] in
+                let recordTimestamp: Bool
+                do {
+                    if hasAlternates {
+                        await client.warmPortals(using: pooledHTTP)
+                    }
+                    try Task.checkCancellation()
+                    if credential.mode == .xtream {
+                        try await client.authenticate()
+                    }
+                    if !hasAlternates, !Task.isCancelled {
+                        await pooledHTTP.warmOrigin(credential.address)
+                    }
+                    recordTimestamp = !Task.isCancelled
+                } catch {
+                    recordTimestamp = !Task.isCancelled && !(error is CancellationError)
+                }
+                await self.finishWarmup(id: id, recordTimestamp: recordTimestamp)
+            }
+        }
+        await waitForWarmup()
+    }
+
+    private func finishWarmup(id: UUID, recordTimestamp: Bool) {
+        guard warmupID == id else { return }
+        warmupID = nil
+        warmupTask = nil
+        if !isClosed, recordTimestamp {
+            lastWarmedAt = ProcessInfo.processInfo.systemUptime
+        }
+        let waiters = warmupWaiters.values
+        warmupWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+
+    private func waitForWarmup() async {
+        guard warmupTask != nil, !isClosed else { return }
+        let waiterID = UUID()
+        await withTaskCancellationHandler {
+            if Task.isCancelled {
+                cancelWarmupWaiter(waiterID)
+                return
+            }
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                warmupWaiters[waiterID] = continuation
+            }
+        } onCancel: {
+            Task { await self.cancelWarmupWaiter(waiterID) }
+        }
+    }
+
+    private func cancelWarmupWaiter(_ waiterID: UUID) {
+        warmupWaiters.removeValue(forKey: waiterID)?.resume()
+        if warmupWaiters.isEmpty {
+            warmupID = nil
+            warmupTask?.cancel()
+            warmupTask = nil
+        }
+    }
+
+    func register(_ locator: AuthenticatedHTTPPlaybackLocator, isLive: Bool, record: IPTVRecord? = nil) throws {
+        guard !isClosed else { throw CancellationError() }
         guard let id = locator.playSessionID, entries.count < 32 else { throw AppError.invalidResponse }
-        entries[id] = Entry(locator: locator, isLive: isLive)
+        entries[id] = Entry(locator: locator, isLive: isLive, record: record)
     }
 
     func resolve(_ locator: AuthenticatedHTTPPlaybackLocator) async throws -> URL {
+        guard !isClosed else { throw CancellationError() }
         guard let id = locator.playSessionID, let entry = entries[id], entry.locator == locator else {
             throw AppError.unauthorized
         }
@@ -705,11 +832,23 @@ private actor IPTVPlaybackSessions {
         let task: Task<Delivery, Error>
         if let pending = entry.pending { task = pending }
         else {
-            task = Task { [client, configuration, isLive = entry.isLive] in
-                let (url, headers, formatHint) = try await client.delivery(locator.itemID)
-                let credential = await client.credential
+            let cachedRecord = entry.record
+            entries[id]?.record = nil
+            let credential = client.credential
+            let pooledHTTP = playbackHTTP(sensitiveValues: [credential.password])
+            task = Task { [client, pooledHTTP, cachedRecord, isLive = entry.isLive] in
+                let delivery: IPTVStreamDelivery
+                if let cachedRecord {
+                    delivery = try await client.delivery(for: cachedRecord)
+                } else {
+                    delivery = try await client.delivery(locator.itemID)
+                }
                 let proxy = try IPTVPlaybackProxy(
-                    origin: url, headers: headers, formatHint: formatHint, configuration: configuration,
+                    origin: delivery.url, headers: delivery.headers, formatHint: delivery.formatHint,
+                    sharedHTTP: pooledHTTP,
+                    originPortal: delivery.originPortal,
+                    alternateOrigins: delivery.alternateOrigins,
+                    portalPool: client.portalPool,
                     sensitiveValues: [credential.password], content: isLive ? .live : .onDemand
                 )
                 do { return try await Delivery(url: proxy.start(), proxy: proxy) }
@@ -726,7 +865,7 @@ private actor IPTVPlaybackSessions {
             await close(id)
             throw error
         }
-        guard entries[id] != nil, !Task.isCancelled else {
+        guard !isClosed, entries[id] != nil, !Task.isCancelled else {
             await delivery.proxy?.stop()
             await close(id)
             throw CancellationError()
@@ -746,6 +885,11 @@ private actor IPTVPlaybackSessions {
         return entry.started
     }
 
+    func preconnect(_ id: String) async {
+        guard let entry = entries[id], entry.isLive, let proxy = entry.delivery?.proxy else { return }
+        await proxy.preconnectDirectLive()
+    }
+
     func close(_ id: String) async {
         guard let entry = entries.removeValue(forKey: id) else { return }
         entry.pending?.cancel()
@@ -756,6 +900,18 @@ private actor IPTVPlaybackSessions {
     }
 
     func closeAll() async {
+        isClosed = true
+        let pendingWarmup = warmupTask
+        warmupID = nil
+        warmupTask = nil
+        lastWarmedAt = nil
+        let waiters = warmupWaiters.values
+        warmupWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+        pendingWarmup?.cancel()
+        await pendingWarmup?.value
         for id in Array(entries.keys) { await close(id) }
+        sharedPlaybackHTTP?.cancel()
+        sharedPlaybackHTTP = nil
     }
 }

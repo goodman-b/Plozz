@@ -20,6 +20,13 @@ struct PlayerPresentationBackFixture: View {
             if dismissed {
                 Text(verbatim: "Player dismissed")
                     .accessibilityIdentifier("player-back-dismissed")
+                if ProcessInfo.processInfo.arguments.contains("--player-info-reopen") {
+                    Button("Reopen same video") {
+                        dismissed = false
+                        presented = true
+                    }
+                    .accessibilityIdentifier("player-info-reopen")
+                }
                 evidence
             } else {
                 Text(verbatim: "Preparing player")
@@ -31,7 +38,7 @@ struct PlayerPresentationBackFixture: View {
             PlayerPresentation(
                 request: PlayRequest(
                     item: state.provider.movie,
-                    startPosition: 0,
+                    startPosition: state.provider.nextEpisode == nil ? max(0, (state.provider.marker?.start ?? 0) - 4) : 7195,
                     versionPreferences: state.preferences
                 ),
                 make: { request, _, _ in state.makePlayer(request) },
@@ -41,6 +48,10 @@ struct PlayerPresentationBackFixture: View {
                 versionPreferences: state.preferences,
                 prepareVersion: { choice, item in
                     state.choice = choice
+                    if state.rateLimitNextPreparation {
+                        state.rateLimitNextPreparation = false
+                        throw AppError.rateLimited(retryAfter: nil)
+                    }
                     do {
                         return try await choice.prepare(
                             item,
@@ -88,12 +99,36 @@ struct PlayerPresentationBackFixture: View {
             marker("player-back-surface-focus", String(state.surfaceFocused))
             marker("player-back-controls", String(state.player?.controls.controlsVisible == true))
             marker("player-back-panel", String(state.player?.controls.isPanelOpen == true))
+            if state.provider.nextEpisode != nil {
+                marker("player-back-selected-version", state.selectedVersion ?? "none")
+                marker("player-up-next-countdown", String(state.player?.controls.upNextCard.advanceAtSeconds != nil))
+            }
+            if state.provider.marker != nil, let player = state.player {
+                marker("player-marker-playhead", String(Int(player.controls.currentSeconds)))
+                marker("player-marker-focus", NSCoder.string(for: nativeFocusFrame))
+                marker("player-marker-deadline", player.controls.autoSkipAtSeconds.map { String(Int(ceil($0))) } ?? "none")
+            }
         }
         .font(.caption2)
     }
 
     private func marker(_ identifier: String, _ value: String) -> some View {
         Text(verbatim: value).accessibilityIdentifier(identifier)
+    }
+
+    private var nativeFocusFrame: CGRect {
+        guard let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+            .flatMap(\.windows).first(where: \.isKeyWindow),
+              let item = UIFocusSystem(for: window)?.focusedItem else { return .zero }
+        if let view = item as? UIView { return view.convert(view.bounds, to: window) }
+        var parent = item.parentFocusEnvironment
+        while let current = parent {
+            if let container = current.focusItemContainer {
+                return container.coordinateSpace.convert(item.frame, to: window)
+            }
+            parent = current.parentFocusEnvironment
+        }
+        return .zero
     }
 }
 
@@ -109,7 +144,9 @@ private final class PlayerPresentationBackState {
     var choice: PlaybackVersionChoiceModel?
     var makeCount = 0
     var preparationCancelled = false
+    var rateLimitNextPreparation = ProcessInfo.processInfo.arguments.contains("--player-rate-limited")
     var surfaceFocused = false
+    var selectedVersion: String?
 
     init() {
         let suite = "com.thatcube.Plozz.FocusHost.PlayerPresentationBack"
@@ -117,21 +154,45 @@ private final class PlayerPresentationBackState {
         defaults.removePersistentDomain(forName: suite)
         self.defaults = defaults
         let settings = PlaybackSettingsModel(store: PlaybackSettingsStore(defaults: defaults))
-        settings.settings.versionSelectionMode = .askEveryTime
+        let arguments = ProcessInfo.processInfo.arguments
+        settings.settings.versionSelectionMode = arguments.contains("--first-version-choice") ? nil : .askEveryTime
         settings.settings.useCommunityMarkers = false
         settings.settings.fadeOnDynamicRangeChange = false
         settings.settings.fadeOnFrameRateChange = false
         self.settings = settings
         preferences = VersionPreferenceStore(defaults: defaults)
-        let arguments = ProcessInfo.processInfo.arguments
+        if arguments.contains("--player-up-next-versions") {
+            settings.settings.setSkipMarkersEnabled(true)
+            settings.settings.setConfiguredSkipMode(.autoDelay, for: .credits, category: .tvShow)
+        }
+        let markerKind = arguments.first { $0.hasPrefix("--player-marker=") }
+            .flatMap { MediaSegment.Kind(rawValue: String($0.dropFirst("--player-marker=".count))) }
+        if let markerKind {
+            settings.settings.setSkipMarkersEnabled(true)
+            let delayed = arguments.contains("--delayed-skip")
+            settings.settings.setConfiguredSkipMode(delayed ? .autoDelay : .on, for: markerKind, category: .movie)
+            if delayed {
+                settings.settings.setSkipAutomaticDelay(10, for: markerKind, category: .movie)
+            }
+        }
         provider = PlayerPresentationBackProvider(
             holdDetails: arguments.contains("--player-back-hold-details"),
-            offerVersions: arguments.contains("--player-back-versions")
+            offerVersions: arguments.contains("--player-back-versions"),
+            offersNextEpisode: arguments.contains("--player-up-next-versions"),
+            marker: markerKind.map {
+                MediaSegment(kind: $0, start: $0 == .credits ? 350 : 5, end: $0 == .credits ? 420 : 65)
+            }
         )
+        if arguments.contains("--remember-720p"), let next = provider.nextEpisode,
+           let version = next.versions.first(where: { $0.id == "low" }) {
+            preferences.rememberVersion(version, forTitle: DetailPlaybackSelection.versionPreferenceKey(for: next))
+        }
     }
 
     func makePlayer(_ request: PlayRequest) -> PlayerViewModel {
         makeCount += 1
+        selectedVersion = request.item.selectedVersionID
+        let next = request.item.id == provider.movie.id ? provider.nextEpisode : nil
         let engine = self.engine
         let player = PlayerViewModel(
             provider: provider,
@@ -143,8 +204,11 @@ private final class PlayerPresentationBackState {
             ),
             playbackSettings: settings.settings,
             startPosition: request.startPosition,
-            engineFactory: EngineFactory(makeNative: { _ in engine }),
-            preferencesStore: PlaybackPreferencesStore(defaults: defaults)
+            engineFactory: provider.marker == nil
+                ? EngineFactory(makeNative: { _ in engine })
+                : EngineFactory(makeNative: { NativeVideoEngine(style: $0, startsMuted: true) }),
+            preferencesStore: PlaybackPreferencesStore(defaults: defaults),
+            neighborResolver: { (nil, next) }
         )
         self.player = player
         return player
@@ -154,6 +218,8 @@ private final class PlayerPresentationBackState {
 private struct PlayerPresentationBackProvider: MediaProvider, CapabilityReporting {
     let holdDetails: Bool
     let offerVersions: Bool
+    var offersNextEpisode = false
+    var marker: MediaSegment? = nil
     let kind: ProviderKind = .jellyfin
     let capabilities: ProviderCapability = [.video, .remoteSubtitles]
     let session = UserSession(
@@ -167,7 +233,9 @@ private struct PlayerPresentationBackProvider: MediaProvider, CapabilityReportin
 
     var movie: MediaItem {
         MediaItem(
-            id: "player-back-movie", title: "Back regression", kind: .movie,
+            id: "player-back-movie", title: "Back regression", kind: offersNextEpisode ? .episode : .movie,
+            people: marker == nil ? [] : [MediaPerson(id: "actor", name: "Fixture actor", kind: "Actor")],
+            runtime: marker == nil ? nil : 420,
             versions: offerVersions ? [
                 MediaVersion(id: "low", height: 720, videoRange: "SDR"),
                 MediaVersion(id: "high", height: 1080, videoRange: "SDR")
@@ -175,16 +243,33 @@ private struct PlayerPresentationBackProvider: MediaProvider, CapabilityReportin
         )
     }
 
+    var nextEpisode: MediaItem? {
+        guard offersNextEpisode else { return nil }
+        return MediaItem(id: "next", title: "Next episode", kind: .episode, versions: [
+            MediaVersion(id: "high", height: 1080, videoRange: "SDR"),
+            MediaVersion(id: "low", height: 720, videoRange: "SDR")
+        ])
+    }
+
     func item(id: String) async throws -> MediaItem {
         if holdDetails { try await Task.sleep(for: .seconds(60)) }
+        if let nextEpisode, id == nextEpisode.id { return nextEpisode }
         return movie
     }
 
     func playbackInfo(for itemID: String) async throws -> PlaybackRequest {
-        PlaybackRequest(
-            item: movie, streamURL: URL(string: "https://example.test/unused.mp4")!
+        if marker != nil {
+            guard let video = Bundle.main.url(forResource: "live-continuity", withExtension: "mp4") else {
+                throw AppError.notFound
+            }
+            return PlaybackRequest(item: movie, streamURL: video)
+        }
+        return PlaybackRequest(
+            item: try await item(id: itemID), streamURL: URL(string: "https://example.test/unused.mp4")!
         )
     }
+
+    func mediaSegments(for itemID: String) async throws -> [MediaSegment] { marker.map { [$0] } ?? [] }
 
     func remoteSubtitleSearch(
         itemID: String, language: String, preference: SubtitleSearchPreference

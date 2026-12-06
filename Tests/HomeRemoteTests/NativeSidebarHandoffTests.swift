@@ -1,7 +1,175 @@
 import XCTest
+import notify
 
 @MainActor
 final class NativeSidebarHandoffTests: XCTestCase {
+    func testEmptySearchBrowsePlacesFilterBesideFirstRailTitle() {
+        let app = XCUIApplication(bundleIdentifier: "com.thatcube.Plozz.FocusHost")
+        app.launchArguments = ["--discover-fixture", "--embedded-discover", "-AppleLanguages", "(en)"]
+        app.launch()
+        defer { app.terminate() }
+        let filter = app.buttons.containing(.staticText, identifier: "Filter: All").firstMatch
+        let heading = app.staticTexts.matching(NSPredicate(format: "label == 'Trending'")).firstMatch
+        XCTAssertTrue(filter.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(heading.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertEqual(filter.frame.midY, heading.frame.midY, accuracy: 6)
+        XCTAssertGreaterThan(filter.frame.minX, heading.frame.maxX)
+    }
+
+    func testDictatedSearchOpensNativeResultsFromPushedHomeDetail() throws {
+        try verifyDictatedSearch(fromPlayer: false)
+    }
+
+    func testDictatedSearchDismissesVideoPlayerAndOpensNativeResults() throws {
+        try verifyDictatedSearch(fromPlayer: true)
+    }
+
+    private func verifyDictatedSearch(fromPlayer: Bool) throws {
+        #if targetEnvironment(simulator)
+        continueAfterFailure = false
+        let notification = "com.thatcube.Plozz.test.search.\(UUID().uuidString)"
+        let app = XCUIApplication(bundleIdentifier: "com.thatcube.Plozz.FocusHost")
+        app.launchEnvironment["PLOZZ_FIXTURE_DICTATED_SEARCH"] = notification
+        app.launchArguments = ["--native-sidebar-detail-fixture", "-com.plozz.syncSetup.enabled", "NO",
+                               "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        defer { app.terminate() }
+        XCTAssertTrue(app.buttons["Fixture movie 0"].firstMatch.waitForExistence(timeout: 30))
+        if hasFocus(app.buttons["Home"].firstMatch, app: app) { XCUIRemote.shared.press(.right) }
+        let focusedCard = app.buttons.matching(NSPredicate(format: "hasFocus == true AND label BEGINSWITH 'Fixture movie '")).firstMatch
+        XCTAssertTrue(focusedCard.waitForExistence(timeout: 10), app.debugDescription)
+        XCUIRemote.shared.press(.select)
+        assertFocused(app.buttons["detail-hero-play"].firstMatch, app: app)
+        if fromPlayer {
+            XCUIRemote.shared.press(.select)
+            // This catalog has no video file. The normal player cover still owns
+            // its Retry action until the dictated search dismisses that cover.
+            let retry = app.buttons.matching(NSPredicate(format: "label IN %@", ["Retry", "Try Again"])).firstMatch
+            XCTAssertTrue(retry.wait(for: \.isHittable, toEqual: true, timeout: 10), app.debugDescription)
+        }
+        XCTAssertEqual(notify_post(notification), UInt32(NOTIFY_STATUS_OK))
+        let field = app.searchFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 10), app.debugDescription)
+        // Some tvOS versions append a dictation hint to the field's AX value.
+        let populated = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@ OR value BEGINSWITH %@", "war", "war, "), object: field)
+        XCTAssertEqual(XCTWaiter.wait(for: [populated], timeout: 10), .completed, app.debugDescription)
+        XCTAssertTrue(app.buttons["War"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["detail-hero-play"].firstMatch.isHittable)
+        if fromPlayer { XCTAssertFalse(app.buttons["Retry"].firstMatch.isHittable) }
+        #else
+        throw XCTSkip("Uses the simulator dictation handoff fixture.")
+        #endif
+    }
+
+    func testSettingsOpensDirectlyFromPushedTitleDetail() throws {
+        try selectFromPushedDetail("Settings", afterEntry: returnFromPlaybackToHome) { app in
+            let playback = app.buttons["settings-section-playback"].firstMatch
+            XCTAssertTrue(playback.waitForExistence(timeout: 3), app.debugDescription)
+            XCTAssertTrue(playback.isHittable, app.debugDescription)
+            XCUIRemote.shared.press(.select)
+            XCTAssertTrue(app.buttons["settings-category-back"].waitForExistence(timeout: 3),
+                          "Select must open the category without Back or another handoff. \(app.debugDescription)")
+        }
+    }
+
+    func testSearchOpensDirectlyFromPushedTitleDetail() throws {
+        try selectFromPushedDetail("Search") { app in
+            let field = app.searchFields.firstMatch
+            XCTAssertTrue(field.waitForExistence(timeout: 3), app.debugDescription)
+            field.typeText("war")
+            let card = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "War")).firstMatch
+            XCTAssertTrue(card.waitForExistence(timeout: 10), app.debugDescription)
+            let filters = app.segmentedControls.containing(.button, identifier: "Top Results").firstMatch
+            XCTAssertTrue(filters.buttons["Episodes"].wait(for: \.isHittable, toEqual: true, timeout: 5), app.debugDescription)
+            XCTAssertFalse(filters.buttons["Other"].exists)
+            XCUIRemote.shared.press(.down)
+            let focusedFilter = filters.buttons.matching(NSPredicate(format: "hasFocus == true")).firstMatch
+            XCTAssertTrue(focusedFilter.waitForExistence(timeout: 4), app.debugDescription)
+            let capture = XCTAttachment(screenshot: app.screenshot())
+            capture.name = "Search filters from keyboard"
+            capture.lifetime = .keepAlways
+            add(capture)
+            XCUIRemote.shared.press(.right)
+            assertFocused(filters.buttons["Movies"], app: app)
+            XCUIRemote.shared.press(.select)
+            XCUIRemote.shared.press(.down)
+            XCTAssertTrue(app.buttons.matching(NSPredicate(
+                format: "hasFocus == true AND label == 'War' AND value CONTAINS '2019'"
+            )).firstMatch.waitForExistence(timeout: 4), app.debugDescription)
+            XCTAssertFalse(app.buttons["The Show"].exists)
+        }
+    }
+
+    private func returnFromPlaybackToHome(_ app: XCUIApplication, capture: (String) -> Void) {
+        XCUIRemote.shared.press(.menu)
+        let playback = app.buttons["settings-section-playback"].firstMatch
+        XCTAssertTrue(playback.waitForExistence(timeout: 5) && playback.isHittable, app.debugDescription)
+        XCTAssertFalse(app.buttons["settings-category-back"].exists)
+        capture("Back from Playback")
+        XCUIRemote.shared.press(.left)
+        assertFocused(app.buttons["Settings"].firstMatch, app: app)
+        let home = app.buttons["Home"].firstMatch
+        for _ in 0..<10 where !hasFocus(home, app: app) { XCUIRemote.shared.press(.up) }
+        assertFocused(home, app: app)
+        XCUIRemote.shared.press(.select)
+        let play = app.buttons["detail-hero-play"].firstMatch
+        let card = app.buttons["Fixture movie 0"].firstMatch
+        // Returning to the prior tab must restore usable Home content; whether
+        // the system retains the pushed detail isn't part of Settings entry.
+        let homeContent = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            self.hasFocus(card, app: app)
+                || (self.hasFocus(play, app: app) && app.staticTexts["Fixture movie 0"].exists)
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [homeContent], timeout: 5), .completed, app.debugDescription)
+        XCTAssertFalse(playback.isHittable)
+        capture(hasFocus(card, app: app) ? "returned to Home card" : "returned to Home detail")
+    }
+
+    private func selectFromPushedDetail(
+        _ destination: String, afterEntry: (XCUIApplication, (String) -> Void) -> Void = { _, _ in },
+        check: (XCUIApplication) -> Void
+    ) throws {
+        #if targetEnvironment(simulator)
+        continueAfterFailure = false
+        let app = XCUIApplication(bundleIdentifier: "com.thatcube.Plozz.FocusHost")
+        app.launchArguments = ["--native-sidebar-detail-fixture", "-com.plozz.syncSetup.enabled", "NO",
+                               "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        defer { app.terminate() }
+        func capture(_ step: String) {
+            let image = XCTAttachment(screenshot: app.screenshot())
+            let hierarchy = XCTAttachment(string: app.debugDescription)
+            for (kind, attachment) in [("screen", image), ("hierarchy", hierarchy)] {
+                attachment.name = "\(destination) - \(step) - \(kind)"
+                attachment.lifetime = .keepAlways
+                add(attachment)
+            }
+        }
+        let card = app.buttons["Fixture movie 0"].firstMatch
+        XCTAssertTrue(card.waitForExistence(timeout: 30), app.debugDescription)
+        if hasFocus(app.buttons["Home"].firstMatch, app: app) { XCUIRemote.shared.press(.right) }
+        assertFocused(card, app: app)
+        XCUIRemote.shared.press(.select)
+        let play = app.buttons["detail-hero-play"].firstMatch
+        assertFocused(play, app: app)
+        capture("pushed detail")
+        XCUIRemote.shared.press(.left)
+        assertFocused(app.buttons["Home"].firstMatch, app: app)
+        let tab = app.buttons[destination].firstMatch
+        for _ in 0..<10 where !hasFocus(tab, app: app) { XCUIRemote.shared.press(.down) }
+        assertFocused(tab, app: app)
+        capture("sidebar")
+        XCUIRemote.shared.press(.select)
+        capture("after selection")
+        check(app)
+        XCTAssertFalse(play.isHittable, "The pushed title must not cover \(destination).")
+        capture("destination")
+        afterEntry(app, capture)
+        #else
+        throw XCTSkip("Requires an owned simulator and its FocusHost fixture.")
+        #endif
+    }
+
     func testBackReturnsShowcaseToTopBeforeOpeningTheNativeSidebar() throws {
         try exerciseBackToTop(showsHero: true)
     }

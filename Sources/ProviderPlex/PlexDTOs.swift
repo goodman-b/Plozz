@@ -88,11 +88,26 @@ struct PlexHub: Decodable {
     let size: Int?
     let totalSize: Int?
     let offset: Int?
-    /// The hub's items. Some hubs return `Directory` entries (e.g. genre folders)
-    /// instead of playable `Metadata`; those are ignored (we only surface playable
-    /// content rows).
+    /// Browsing hubs can contain genre directories; PMS search also returns
+    /// actual shows under `Directory` rather than `Metadata`.
     let Metadata: [PlexMetadata]?
-    let Directory: [PlexDirectory]?
+    let Directory: [PlexHubDirectory]?
+}
+
+struct PlexHubDirectory: Decodable {
+    let show: PlexMetadata?
+    private enum CodingKeys: String, CodingKey { case type }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        // Home only needs the presence of directories. An incomplete show
+        // shouldn't break other hubs; search can still use the flat endpoint.
+        if try fields.decodeIfPresent(String.self, forKey: .type) == "show" {
+            show = try? PlexMetadata(from: decoder)
+        } else {
+            show = nil
+        }
+    }
 }
 
 /// A library section (`/library/sections`).
@@ -100,6 +115,8 @@ struct PlexDirectory: Decodable {
     let key: String?
     let title: String?  // l10n:content — server-supplied library section title
     let type: String?          // "movie", "show", "artist", "photo"
+    let agent: String?
+    let scanner: String?
     let thumb: String?
     let art: String?
     let composite: String?
@@ -109,6 +126,18 @@ struct PlexDirectory: Decodable {
     /// The grouping's sort value — the first character (`"A"`…`"Z"`, `"#"`,
     /// `"1-9"`, …) on the `firstCharacter` facet.
     let titleSort: String?
+
+    static func isPersonalAgent(_ identifier: String) -> Bool {
+        identifier == "com.plexapp.agents.none" || identifier == "tv.plex.agents.none"
+    }
+
+    var usesPersonalVideoAgent: Bool {
+        guard type == "movie" else { return false }
+        if let agent, !agent.isEmpty {
+            return Self.isPersonalAgent(agent)
+        }
+        return scanner == "Plex Video Files" || scanner == "Plex Video Files Scanner"
+    }
 }
 
 /// A media item: movie, show, season, episode, …
@@ -449,6 +478,7 @@ struct PlexStream: Decodable {
     let extendedDisplayTitle: String?
     let title: String? // l10n:content — container track title
     let hearingImpaired: Bool?
+    let visualImpaired: Bool?
     let selected: Bool?
     let `default`: Bool?
     let forced: Bool?
@@ -496,6 +526,7 @@ struct PlexStream: Decodable {
         extendedDisplayTitle = c.flexibleString(.extendedDisplayTitle)
         title = c.flexibleString(.title)
         hearingImpaired = c.flexibleBool(.hearingImpaired)
+        visualImpaired = c.flexibleBool(.visualImpaired)
         selected = c.flexibleBool(.selected)
         `default` = c.flexibleBool(.default)
         forced = c.flexibleBool(.forced)
@@ -520,7 +551,7 @@ struct PlexStream: Decodable {
     private enum CodingKeys: String, CodingKey {
         case id, streamType, index, codec, profile, language, languageTag, languageCode
         case displayTitle, extendedDisplayTitle, selected, `default`, forced, key
-        case title, hearingImpaired
+        case title, hearingImpaired, visualImpaired
         case width, height, frameRate, bitDepth, scanType, colorTrc
         case DOVIPresent, DOVIProfile, DOVILevel, DOVIBLPresent, DOVIBLCompatID
         case channels, samplingRate, audioChannelLayout, bitrate

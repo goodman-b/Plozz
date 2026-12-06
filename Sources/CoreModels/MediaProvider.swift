@@ -2,10 +2,11 @@ import Foundation
 
 /// The provider abstraction that lets Plozz support multiple backends.
 ///
-/// Plozz ships **two** first-class conformers — `ProviderJellyfin.JellyfinProvider`
-/// and `ProviderPlex.PlexProvider` — and treats them as co-equal: features above
-/// this protocol are written once and work against either. Adding another backend
-/// (e.g. Overseerr) means writing one new conformer plus a `ProviderKind` case.
+/// Managed servers, IPTV, network shares and music-only Subsonic use this seam.
+/// Jellyfin and Emby share `ProviderJellyfin.JellyfinProvider`; Plex, Silo,
+/// shares, IPTV and Subsonic have their own adapters. Shared features respect
+/// provider capabilities rather than assuming every source has a video library,
+/// server-side transcoding or remote watch state.
 ///
 /// All methods are `async` and throw `AppError`. Implementations must:
 ///  * never log secrets/tokens;
@@ -23,6 +24,10 @@ public protocol MediaProvider: Sendable {
     /// Fresh cards with a complete provider-supplied identity can opt out via
     /// `MediaItem.catalogIdentityIsComplete`; inferred IDs alone cannot.
     var catalogIdentityRequiresEnrichment: Bool { get }
+
+    /// Catalog cards omit resume positions. History discovery must supplement
+    /// them with the complete, library-scoped Continue Watching feed.
+    var catalogResumeRequiresEnrichment: Bool { get }
 
     /// Browsing metadata may omit lazily resolved files. Offer explicit source
     /// discovery when opening the version picker; never preload it while browsing.
@@ -52,6 +57,8 @@ public protocol MediaProvider: Sendable {
     /// Continues the exact Home feed in provider order, not an unrestricted library.
     func homeRowPage(_ feed: HomeRowFeed, startIndex: Int, limit: Int) async throws -> HomeRowPage
 
+    func libraryRecentlyAddedPage(in libraryID: String, kind: MediaItemKind, startIndex: Int, limit: Int) async throws -> HomeRowPage
+
     /// "Continue Watching" restricted to the given libraries, used by the Home
     /// aggregator to honour the user's per-library Home-visibility *at fetch
     /// time* — and, crucially, to stamp each returned item's `libraryID` so
@@ -78,6 +85,10 @@ public protocol MediaProvider: Sendable {
 
     /// Full presentation metadata without probe-capable playback preparation.
     func item(id: String) async throws -> MediaItem
+
+    /// Fresh watch-state evidence. Providers with presentation-only runtime
+    /// fallbacks can exclude them from tracker edition checks here.
+    func trackerHistoryItem(id: String) async throws -> MediaItem
 
     /// Authoritative file inventory for explicit playback or version selection.
     /// This may trigger expensive server-side probing even without opening a stream.
@@ -113,6 +124,9 @@ public protocol MediaProvider: Sendable {
     /// request. For potentially large containers (top-level libraries with
     /// hundreds of items) use `items(in:page:)` instead so the UI can page.
     func children(of itemID: String) async throws -> [MediaItem]
+
+    /// Library episodes for a specific season of a series, in playback order.
+    func episodes(inSeason seasonID: String, ofSeries seriesID: String) async throws -> [MediaItem]
 
     /// A single page of a container's children, for scalable browsing of large
     /// libraries. Implementations request only `page.limit` items starting at
@@ -219,6 +233,9 @@ public protocol MediaProvider: Sendable {
     /// episodes) and return at most `limit` items. Callers debounce input and
     /// guard against stale responses, so this need only perform a single query.
     func search(query: String, limit: Int) async throws -> [MediaItem]
+
+    /// True only when a keystroke cannot trigger network search or catalog synchronization.
+    var searchesOnDevice: Bool { get }
 
     /// Search, **excluding** the given libraries — used to keep **app-wide
     /// disabled** libraries out of Search results. `disabledLibraryIDs` are the
@@ -510,10 +527,19 @@ public enum MediaProviderURLIdentity {
 // doubles) inherit safe no-ops, so adding the capability never forces every
 // conformer to implement it.
 public extension MediaProvider {
+    func episodes(inSeason seasonID: String, ofSeries seriesID: String) async throws -> [MediaItem] {
+        try await children(of: seasonID)
+    }
+
+    func trackerHistoryItem(id: String) async throws -> MediaItem {
+        try await item(id: id)
+    }
+
     func externalMediaLink(for itemID: String, mediaSourceID: String?) async throws -> ExternalMediaLink {
         throw AppError.unknown("This source does not support external title links.")
     }
     var catalogIdentityRequiresEnrichment: Bool { false }
+    var catalogResumeRequiresEnrichment: Bool { false }
     var playbackInventoryRequiresEnrichment: Bool { false }
     var sharesLibraryInventoryAcrossProfiles: Bool { true }
 
@@ -649,13 +675,15 @@ public extension MediaProvider {
     /// Default: no person records to search by name.
     func person(named name: String) async throws -> MediaPerson? { nil }
 
-    /// Default: ignore the exclusions and run the unscoped search. Providers that
-    /// can attribute results to a library (Plex `librarySectionID`) or scope the
-    /// query (Jellyfin `ParentId`) override this; everyone else inherits this
-    /// pass-through, so enabling app-wide "disable" only affects Search where the
-    /// provider can actually honour it.
+    var searchesOnDevice: Bool { false }
+
+    /// Providers with scoped server queries can filter before retrieval. A sparse
+    /// unscoped row cannot prove membership when a library is explicitly excluded.
     func search(query: String, limit: Int, excludingLibraries disabledLibraryIDs: [String]) async throws -> [MediaItem] {
-        try await search(query: query, limit: limit)
+        let hits = try await search(query: query, limit: limit)
+        guard !disabledLibraryIDs.isEmpty else { return hits }
+        let disabled = Set(disabledLibraryIDs)
+        return hits.filter { $0.libraryID.map { !disabled.contains($0) } ?? false }
     }
 
     func remoteSubtitleSearch(itemID: String, language: String, preference: SubtitleSearchPreference) async throws -> [RemoteSubtitle] { [] }
@@ -807,6 +835,8 @@ public enum SortField: String, CaseIterable, Codable, Sendable {
     case name
     /// When the item was added to the library.
     case dateAdded
+    /// When the newest addition among a series' episodes entered the library.
+    case lastEpisodeDateAdded
     /// The item's original release/premiere date.
     case releaseDate
     /// Audience/community score.
@@ -839,6 +869,11 @@ public enum SortField: String, CaseIterable, Codable, Sendable {
                 "sortField.dateAdded",
                 defaultValue: "Date Added",
                 comment: "Library sort menu option."
+            )
+        case .lastEpisodeDateAdded:
+            return LocalizedStringResource(
+                "sortField.lastEpisodeDateAdded", defaultValue: "Last Episode Date Added",
+                comment: "Sort shows by when an episode was last added to the library, not by air date."
             )
         case .releaseDate:
             return LocalizedStringResource(

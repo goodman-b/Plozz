@@ -273,6 +273,39 @@ final class IPTVIntegrationTests: XCTestCase {
         XCTAssertTrue(IPTVFixture.state.requests.allSatisfy { $0.url?.path.hasPrefix("/prefix/") == true })
     }
 
+    func testVODSearchReservesLiteralTitlesAcrossEnabledCatalogs() async throws {
+        let movies = (0..<60).map { "#EXTINF:-1,About Time \($0)\nhttps://provider.test/movie/\($0).mkv" }
+        let playlist = (["#EXTM3U"] + movies + [
+            "#EXTINF:-1,Time II\nhttps://provider.test/movie/next.mkv",
+            "#EXTINF:-1,Time\nhttps://provider.test/movie/exact.mkv",
+            "#EXTINF:-1,Time S01E01\nhttps://provider.test/series/time.mp4",
+            "#EXTINF:-1,100%_Real\nhttps://provider.test/movie/literal.mkv"
+        ]).joined(separator: "\n") + "\n"
+        IPTVFixture.state.handler = { _ in (200, [:], Data(playlist.utf8)) }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let credential = try IPTVCredential(mode: .playlist, address: XCTUnwrap(URL(string: "https://provider.test/list")))
+        let session = try await IPTVProvider.signIn(credential: credential, name: "Fixture", deviceID: "device",
+                                                    cacheDirectory: root, configuration: configuration())
+        let provider = try IPTVProvider(
+            context: .init(session: session, accountID: "search", credentialRevision: .init(),
+                           localMediaContext: .init(accountID: "search", profileID: "viewer", profileNamespace: nil)),
+            cacheDirectory: root, configuration: configuration()
+        )
+        addTeardownBlock { await provider.teardown() }
+
+        let hits = try await provider.search(query: "tiME", limit: 3)
+        XCTAssertEqual(hits.count, 3)
+        XCTAssertEqual(Set(hits.filter { $0.title == "Time" }.map(\.kind)), [.series, .movie])
+        XCTAssertTrue(hits.contains { $0.title == "Time II" })
+        let scoped = try await provider.search(query: "time", limit: 3, excludingLibraries: ["movies"])
+        XCTAssertEqual(scoped.map(\.libraryID), ["series"])
+        let literal = try await provider.search(query: "%_", limit: 3)
+        XCTAssertEqual(literal.map(\.title), ["100%_Real"])
+        let broad = try await provider.search(query: "time 42", limit: 3)
+        XCTAssertEqual(broad.map(\.title), ["About Time 42"])
+    }
+
     func testExternalXtreamVideosUseOriginWithoutOpeningALocalPlaybackSession() async throws {
         IPTVFixture.state.handler = Self.xtream
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -2614,20 +2647,24 @@ final class IPTVIntegrationTests: XCTestCase {
             #EXTM3U
             #EXTINF:120 tvg-logo="https://provider.test/poster/fixture-private-key/image.jpg",Movie
             https://provider.test/movie/one.mp4
+            #EXTINF:120 tvg-logo="https://provider.test/poster/fixture-query-token/image.jpg",Another Movie
+            https://provider.test/movie/two.mp4
 
             """.utf8))
         }
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let credential = try IPTVCredential(
-            mode: .playlist, address: XCTUnwrap(URL(string: "https://provider.test/list")),
+            mode: .playlist, address: XCTUnwrap(URL(string: "https://provider.test/list?token=fixture-query-token")),
             headers: ["X-Provider-Key": "fixture-private-key"]
         )
         let client = try IPTVClient(credential: credential, directory: root, configuration: configuration())
         let page = try await client.page(library: "movies", kind: .movie, page: .init(limit: 10))
-        XCTAssertEqual(page.totalCount, 1)
-        XCTAssertNil(page.items.first?.posterURL)
-        XCTAssertFalse(String(decoding: try JSONEncoder().encode(page.items), as: UTF8.self).contains("fixture-private-key"))
+        XCTAssertEqual(page.items.count, 2)
+        XCTAssertTrue(page.items.allSatisfy { $0.posterURL == nil })
+        let publicItems = String(decoding: try JSONEncoder().encode(page.items), as: UTF8.self)
+        XCTAssertFalse(publicItems.contains("fixture-private-key"))
+        XCTAssertFalse(publicItems.contains("fixture-query-token"))
     }
 
     func testHTTPImportIndexesAndPagesBeyondLegacyEntryLimit() async throws {

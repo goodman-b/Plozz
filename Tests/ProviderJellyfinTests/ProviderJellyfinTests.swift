@@ -128,7 +128,7 @@ final class JellyfinProviderMappingTests: XCTestCase {
             XCTAssertEqual(track.language, "fr")
             XCTAssertEqual(track.displayTitle, "French DTS 5.1 VFQ")
             XCTAssertEqual(
-                TrackLabeling.audioLabel(displayTitle: track.displayTitle, language: track.language,
+                TrackLabeling.audioLabel(displayTitle: track.displayTitle, sourceTitle: track.sourceTitle, language: track.language,
                                         codec: track.codec, channels: track.channels, trackID: track.id,
                                         locale: Locale(identifier: "fr")),
                 TrackLabel(base: .content("Français"), qualifiers: [.version("VFQ"), .format("DTS 5.1")])
@@ -153,6 +153,27 @@ final class JellyfinProviderMappingTests: XCTestCase {
         XCTAssertFalse(provider.map(stream: plain).isHearingImpaired)
     }
 
+    func testContainerNamesSurviveJellyfinAndEmbyMappingPaths() throws {
+        for kind in [ProviderKind.jellyfin, .emby] {
+            var session = makeSession()
+            session.server.provider = kind
+            let provider = JellyfinProvider(session: session, http: StubHTTPClient())
+            for (type, title) in [("Audio", "Director Commentary"), ("Subtitle", "Signs & Songs")] {
+                let json = """
+                {"Index":3,"Type":"\(type)","Codec":"\(type == "Audio" ? "aac" : "subrip")",
+                 "Language":"eng","DisplayTitle":"English","Title":"\(title)"}
+                """
+                let dto = try JSONDecoder.plozz.decode(MediaStreamDto.self, from: Data(json.utf8))
+                XCTAssertEqual(provider.map(stream: dto).sourceTitle, title)
+                if type == "Subtitle" {
+                    let track = try provider.map(subtitleStream: dto, itemID: "movie", sourceID: "file")
+                    XCTAssertEqual(track.sourceTitle, title)
+                    XCTAssertNotNil(track.deliverySource)
+                }
+            }
+        }
+    }
+
     func testSubtitleVersionsSurviveBothJellyfinAndEmbyMappingPaths() throws {
         for kind in [ProviderKind.jellyfin, .emby] {
             var session = makeSession()
@@ -173,7 +194,7 @@ final class JellyfinProviderMappingTests: XCTestCase {
                     XCTAssertTrue(track.isForced)
                     XCTAssertEqual(
                         TrackLabeling.subtitleLabel(
-                            displayTitle: track.displayTitle, language: track.language, codec: track.codec,
+                            displayTitle: track.displayTitle, sourceTitle: track.sourceTitle, language: track.language, codec: track.codec,
                             isForced: track.isForced, isImageBased: track.isImageBasedSubtitle,
                             trackID: track.id, locale: Locale(identifier: "en")
                         ),
@@ -204,14 +225,15 @@ final class JellyfinProviderMappingTests: XCTestCase {
 
     private func makeSession(
         baseURL: URL = URL(string: "http://host:8096")!,
-        token: String = "TOKEN"
+        token: String = "TOKEN",
+        provider: ProviderKind = .jellyfin
     ) -> UserSession {
         UserSession(
             server: MediaServer(
                 id: "s",
                 name: "Home",
                 baseURL: baseURL,
-                provider: .jellyfin
+                provider: provider
             ),
             userID: "u1",
             userName: "Alice",
@@ -383,6 +405,35 @@ final class JellyfinProviderMappingTests: XCTestCase {
                        "NextUp must exclude resumable items so it complements, not duplicates, Resume")
     }
 
+    func testNextUpPrefixesAndUnlimitedBrowsingPreserveAllBoundedPages() async throws {
+        for kind in [ProviderKind.jellyfin, .emby] {
+            for limit in [100, 120, 235, Int.max] {
+                let expectedCount = min(limit, 300)
+                let stub = StubHTTPClient()
+                let pages = stride(from: 0, to: expectedCount, by: 100).map { start in
+                    let items = (start..<min(start + 100, expectedCount)).map {
+                        #"{"Id":"next-\#($0)","Type":"Episode"}"#
+                    }.joined(separator: ",")
+                    return #"{"Items":[\#(items)],"TotalRecordCount":300}"#
+                }
+                stub.stubSequence(pathSuffix: "/Shows/NextUp", jsons: pages)
+                var session = makeSession()
+                session.server.provider = kind
+                let provider = JellyfinProvider(session: session, http: stub)
+                let items = try await provider.homeNextUp(libraryID: "shows", limit: limit)
+                XCTAssertEqual(items.map(\.id), (0..<expectedCount).map { "next-\($0)" })
+                XCTAssertEqual(stub.sentPaths.count, pages.count)
+                XCTAssertTrue(stub.sentQueryItems.allSatisfy {
+                    $0.first { $0.name == "ParentId" }?.value == "shows"
+                })
+                XCTAssertEqual(
+                    stub.sentQueryItems.compactMap { $0.first { $0.name == "Limit" }?.value },
+                    stride(from: 0, to: expectedCount, by: 100).map { String(min(100, limit - $0)) }
+                )
+            }
+        }
+    }
+
     func testContinueWatchingDedupesItemPresentInBothResumeAndNextUp() async throws {
         let stub = StubHTTPClient()
         stub.stub(pathSuffix: "/Users/u1/Items/Resume", json: """
@@ -398,6 +449,22 @@ final class JellyfinProviderMappingTests: XCTestCase {
         let items = try await provider.continueWatching(limit: 10)
         XCTAssertEqual(items.map(\.id), ["dup"], "An item in both feeds must appear once")
         XCTAssertEqual(items.first?.resumePosition, 1800, "Dedup must keep the Resume copy that carries resume position")
+    }
+
+    func testBriefResumeRequiresIndependentNextUpEvidence() async throws {
+        for kind in [ProviderKind.jellyfin, .emby] {
+            let stub = StubHTTPClient()
+            let next = #"{"Id":"next","Name":"Next","Type":"Episode","UserData":{"PlaybackPositionTicks":20000000}}"#
+            let other = next.replacingOccurrences(of: "next", with: "first")
+            stub.stub(pathSuffix: "/Users/u1/Items/Resume", json: #"{"Items":[\#(other),\#(next)],"TotalRecordCount":2}"#)
+            stub.stub(pathSuffix: "/Shows/NextUp", json: #"{"Items":[\#(next)],"TotalRecordCount":1}"#)
+            let provider = JellyfinProvider(session: makeSession(provider: kind), http: stub)
+            let items = try await provider.homeContinueWatching(limit: 1, inLibraries: nil, separateNextUp: false)
+            XCTAssertEqual(items.map(\.id), ["next"])
+            XCTAssertNil(items.first?.resumePosition)
+            let history = try await provider.continueWatching(limit: .max, includeSeriesRecency: false)
+            XCTAssertEqual(history.first { $0.id == "next" }?.resumePosition, 2)
+        }
     }
 
     func testContinueWatchingStampsNextUpWithSeriesLastPlayedDate() async throws {
@@ -592,6 +659,23 @@ final class JellyfinProviderMappingTests: XCTestCase {
             .filter { $0.0.hasSuffix("/Users/u1/Items/Resume") }
             .compactMap { $0.1.first { $0.name == "StartIndex" }?.value }
         XCTAssertEqual(starts, ["0", "2", "3"])
+    }
+
+    func testLiveChannelsAreExcludedWithoutDroppingRecordingsOrLosingResumePages() async throws {
+        for limit in [10, Int.max] {
+            let stub = StubHTTPClient()
+            let channel = #"{"Id":"news","Type":"TvChannel"}"#
+            let recording = #"{"Id":"match","Type":"Recording"}"#
+            let pages = limit == .max
+                ? [#"{"Items":[\#(channel)],"TotalRecordCount":2}"#,
+                   #"{"Items":[\#(recording)],"TotalRecordCount":2}"#]
+                : [#"{"Items":[\#(channel),\#(recording)],"TotalRecordCount":2}"#]
+            stub.stubSequence(pathSuffix: "/Users/u1/Items/Resume", jsons: pages)
+            stub.stub(pathSuffix: "/Shows/NextUp", json: #"{"Items":[],"TotalRecordCount":0}"#)
+            let provider = JellyfinProvider(session: makeSession(), http: stub)
+            let items = try await provider.continueWatching(limit: limit)
+            XCTAssertEqual(items.map(\.id), ["match"])
+        }
     }
 
     func testFiniteContinueWatchingKeepsSingleRequestBehavior() async throws {
@@ -1100,6 +1184,24 @@ final class JellyfinProviderMappingTests: XCTestCase {
         XCTAssertEqual(query.first(where: { $0.name == "SortOrder" })?.value, "Ascending")
     }
 
+    func testLastEpisodeDateAddedRequestsSeriesFromJellyfinAndEmby() async throws {
+        for kind in [ProviderKind.jellyfin, .emby] {
+            let stub = StubHTTPClient()
+            stub.stub(pathSuffix: "/Users/u1/Items", json: #"{"Items":[],"TotalRecordCount":0}"#)
+            let provider = JellyfinProvider(session: makeSession(provider: kind), http: stub)
+            XCTAssertTrue(provider.supportedSortFields(in: "lib", kind: .series).contains(.lastEpisodeDateAdded))
+            XCTAssertFalse(provider.supportedSortFields(in: "lib", kind: .mixedLibrary).contains(.lastEpisodeDateAdded))
+            for direction in SortDirection.allCases {
+                _ = try await provider.items(in: "lib", kind: .series,
+                                             page: .init(sort: .init(field: .lastEpisodeDateAdded, direction: direction)))
+                let query = try XCTUnwrap(stub.queryItems(forPathSuffix: "/Users/u1/Items"))
+                XCTAssertTrue(query.contains(.init(name: "IncludeItemTypes", value: "Series")))
+                XCTAssertTrue(query.contains(.init(name: "SortBy", value: "DateLastContentAdded")))
+                XCTAssertTrue(query.contains(.init(name: "SortOrder", value: direction == .ascending ? "Ascending" : "Descending")))
+            }
+        }
+    }
+
     func testItemsPageMapsEachSortFieldToJellyfinSortBy() async throws {
         let expected: [SortField: String] = [
             .name: "SortName",
@@ -1229,6 +1331,25 @@ final class JellyfinProviderMappingTests: XCTestCase {
         XCTAssertTrue(stub.sentPaths.isEmpty)
     }
 
+    func testCrowdedEpisodePageCannotHideExactFilmOrSeriesOnJellyfinAndEmby() async throws {
+        for kind in [ProviderKind.jellyfin, .emby] {
+            var session = makeSession()
+            session.server.provider = kind
+            let stub = StubHTTPClient()
+            let path = "/Users/u1/Items"
+            for (types, rows) in [
+                ("Movie,Series,Episode", #"{"Id":"e1","Name":"War Games","Type":"Episode"},{"Id":"e2","Name":"War Stories","Type":"Episode"}"#),
+                ("Movie", #"{"Id":"film","Name":"War","Type":"Movie"}"#),
+                ("Series", #"{"Id":"series","Name":"War","Type":"Series"}"#)
+            ] {
+                stub.stub(pathSuffix: path, requiring: [.init(name: "IncludeItemTypes", value: types)],
+                          json: "{\"Items\":[\(rows)]}")
+            }
+            let hits = try await JellyfinProvider(session: session, http: stub).search(query: "War", limit: 2)
+            XCTAssertEqual(Set(hits.map(\.id)), ["film", "series"])
+        }
+    }
+
     func testItemMapsNativeRatingsAndProviderIDs() async throws {
         let stub = StubHTTPClient()
         stub.stub(pathSuffix: "/Users/u1/Items/i1", json: """
@@ -1259,23 +1380,58 @@ final class JellyfinProviderMappingTests: XCTestCase {
         XCTAssertFalse(item.ratings.contains { $0.source == .critic })
     }
 
-    func testEpisodeChildrenPreserveCombinedRangesAndExcludeVirtualPlayback() async throws {
+    func testSeasonChildrenOmitFiveVirtualEpisodesButKeepAllFiveLibraryIDs() async throws {
+        let missing = (6...10).map { number in
+            """
+            {"Id":"missing-\(number)","Name":"Episode \(number)","Type":"Episode","IndexNumber":\(number),
+             "Overview":"Synopsis for another cut","LocationType":"Virtual","ImageTags":{"Primary":"still"}}
+            """
+        }.joined(separator: ",")
+        let listing = """
+        {"Items":[
+            \(missing),
+            {"Id":"one","Type":"Episode","IndexNumber":1,"Overview":"The first installment"},
+            {"Id":"two","Type":"Episode","IndexNumber":2,"LocationType":"Remote"},
+            {"Id":"three","Type":"Episode","IndexNumber":3,"MediaSources":[]},
+            {"Id":"four","Type":"Episode","IndexNumber":4,"LocationType":"FileSystem"},
+            {"Id":"five","Type":"Episode","IndexNumber":5,"IndexNumberEnd":6,"LocationType":"FileSystem"}
+        ],"TotalRecordCount":10}
+        """
+        for kind: ProviderKind in [.jellyfin, .emby] {
+            let stub = StubHTTPClient()
+            if kind == .jellyfin {
+                stub.stub(pathSuffix: "/Shows/show/Episodes", requiring: [
+                    .init(name: "SeasonId", value: "season1"), .init(name: "UserId", value: "u1"),
+                    .init(name: "IsMissing", value: "false")
+                ], json: listing)
+            } else {
+                stub.stub(pathSuffix: "/Users/u1/Items", requiring: [.init(name: "ParentId", value: "season1")], json: listing)
+            }
+            let provider = JellyfinProvider(session: makeSession(provider: kind), http: stub)
+            let listing = try await EpisodeChildListing.fetch(from: provider, containerID: "season1", seriesID: "show")
+            let episodes = listing.items
+            XCTAssertEqual(listing.evidence.returnedEpisodes, 10)
+            XCTAssertEqual(listing.evidence.origin, kind == .jellyfin ? .seasonRequest : .childrenRequest)
+
+            XCTAssertEqual(episodes.map(\.id), ["one", "two", "three", "four", "five"])
+            XCTAssertEqual(episodes.first?.overview, "The first installment")
+            XCTAssertEqual(episodes.last?.episodeNumberEnd, 6)
+        }
+    }
+
+    func testSeriesChildrenKeepVirtualSeasonAndPlayableLooseSpecial() async throws {
         let stub = StubHTTPClient()
         stub.stub(pathSuffix: "/Users/u1/Items", json: """
         {"Items":[
-            {"Id":"combined","Name":"Episodes 1 and 2","Type":"Episode",
-             "ParentIndexNumber":1,"IndexNumber":1,"IndexNumberEnd":2,"LocationType":"FileSystem"},
-            {"Id":"missing","Name":"Episode 3","Type":"Episode",
-             "ParentIndexNumber":1,"IndexNumber":3,"LocationType":"Virtual"}
-        ],"TotalRecordCount":2}
+            {"Id":"special","Type":"Episode","ParentIndexNumber":0,"IndexNumber":12},
+            {"Id":"missing","Type":"Episode","ParentIndexNumber":0,"IndexNumber":1,"LocationType":"Virtual"},
+            {"Id":"season","Type":"Season","IndexNumber":1,"LocationType":"Virtual"}
+        ]}
         """)
         let provider = JellyfinProvider(session: makeSession(), http: stub)
-        let episodes = try await provider.children(of: "season1")
-
-        XCTAssertEqual(episodes[0].episodeNumberEnd, 2)
-        XCTAssertTrue(episodes[0].locallyValidatedPlayableSource)
-        XCTAssertFalse(episodes[1].locallyValidatedPlayableSource)
-        XCTAssertNil(episodes[1].episodeNumberEnd)
+        let listing = try await EpisodeChildListing.fetch(from: provider, containerID: "show")
+        XCTAssertEqual(listing.items.map(\.id), ["special", "season"])
+        XCTAssertEqual(listing.evidence, .init(origin: .childrenRequest, returnedEpisodes: 2))
     }
 
     func testItemCommunityRatingDoesNotInventTMDBProvenance() async throws {

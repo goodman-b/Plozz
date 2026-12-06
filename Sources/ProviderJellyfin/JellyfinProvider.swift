@@ -7,7 +7,7 @@ import CoreNetworking
 /// Holds an authenticated `JellyfinClient` and maps Jellyfin DTOs onto the
 /// provider-agnostic `CoreModels` types. Feature modules depend only on
 /// `MediaProvider`; this is the single place Jellyfin specifics live.
-public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProviding, SeriesResumeProviding, SeriesIdentityProviding, AuthenticatedHTTPOriginProviding, ServerAddressUpdating {
+public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProviding, SeriesResumeProviding, SeriesIdentityProviding, SeriesPremiereProviding, AuthenticatedHTTPOriginProviding, ServerAddressUpdating, EpisodeListingEvidenceProviding {
     public var playbackInventoryRequiresEnrichment: Bool { true }
 
     public let kind: ProviderKind
@@ -29,11 +29,19 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
     private var connectionAddresses: [URL] { client.addressResolver?.addresses ?? [session.server.baseURL] }
 
     public func updateServerAddresses(_ alternatives: [URL]) {
-        client.addressResolver?.updateAlternatives(alternatives)
+        client.addressResolver?.updateAlternatives(Self.addresses(for: session.server, manual: alternatives))
+    }
+
+    private static func addresses(for server: MediaServer, manual: [URL]) -> [URL] {
+        manual + (server.provider == .emby ? server.connectionURLs ?? [server.baseURL] : [])
     }
 
     public func resolveAuthenticatedHTTPOrigin() async throws -> URL {
         try await client.addressResolver?.resolved() ?? client.baseURL
+    }
+
+    public func resolveAuthenticatedHTTPToken(stored: String) async throws -> String {
+        try await client.embyConnectionToken?.resolve() ?? stored
     }
 
     public init(
@@ -42,6 +50,7 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
         credentialRevision: CredentialRevision = CredentialRevision(),
         http: HTTPClient = URLSessionHTTPClient(),
         interactiveHTTP: HTTPClient? = nil,
+        embyConnectionToken: (@Sendable () async throws -> String)? = nil,
         hybridEngineEnabled: Bool = false,
         authenticatedStreamProber: (any AuthenticatedHTTPStreamProbing)? = nil,
         addressProbe: any HTTPClient = URLSessionHTTPClient(session: .plozzDiscovery),
@@ -60,16 +69,18 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
         self.authenticatedStreamProber = authenticatedStreamProber
         self.hybridEngineEnabled = hybridEngineEnabled
         self.probeDescriptors = MediaBrowserProbeDescriptorStore()
+        let device = JellyfinDeviceProfile(deviceID: session.deviceID)
         self.client = JellyfinClient(
             baseURL: session.server.baseURL,
-            deviceProfile: JellyfinDeviceProfile(deviceID: session.deviceID),
+            deviceProfile: device,
             providerKind: session.server.provider,
-            token: session.accessToken,
+            token: embyConnectionToken == nil ? session.accessToken : nil,
             http: http,
             interactiveHTTP: interactiveHTTP,
+            embyConnectionToken: embyConnectionToken,
             capabilityProfile: .detected(hybridEngineEnabled: hybridEngineEnabled),
             serverID: session.server.id,
-            alternateURLs: session.server.alternateConnectionURLs ?? [],
+            alternateURLs: Self.addresses(for: session.server, manual: session.server.alternateConnectionURLs ?? []),
             addressProbe: addressProbe,
             playbackRequests: playbackRequests
         )
@@ -97,7 +108,7 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
             MediaLibrary(
                 id: dto.Id,
                 title: dto.Name ?? "Library",
-                kind: Self.kind(forCollectionType: dto.CollectionType),
+                kind: libraryKind(for: dto),
                 // A view with no name of its own gets ours, so it is copy.
                 synthesizedName: dto.Name == nil ? .generic : nil,
                 imageURL: Self.imageURL(for: dto, kind: .primary, maxWidth: 400, client: client),
@@ -110,22 +121,45 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
                 id: collectionDirectoryID, title: "Collections", kind: .collection, synthesizedName: .collections
             ))
         }
-        for index in libraries.indices where libraries[index].kind == .collection {
-            do {
-                libraries[index].hasCollections = try await collectionDirectoryHasItems(
-                    in: libraries[index].id
-                )
-            } catch {
-                let failure = (error as? AppError) ?? .invalidResponse
-                if Task.isCancelled || error is CancellationError || failure == .cancelled {
-                    throw CancellationError()
-                }
-                PlozzLog.networking.error(
-                    "Collection availability failed provider=\(kind.rawValue) error=\(HandoffDiagnostics.errorCode(failure))"
-                )
+        let probes = libraries.enumerated().filter { $0.element.kind == .collection }
+            .map { (index: $0.offset, id: $0.element.id) }
+        let availability = try await withThrowingTaskGroup(of: (Int, Bool?).self) { group in
+            try Task.checkCancellation()
+            var next = min(4, probes.count)
+            for probe in probes.prefix(next) {
+                group.addTask { (probe.index, try await collectionAvailability(in: probe.id)) }
             }
+            var result: [Int: Bool] = [:]
+            for try await (index, available) in group {
+                try Task.checkCancellation()
+                if let available { result[index] = available }
+                if next < probes.count {
+                    let probe = probes[next]
+                    next += 1
+                    group.addTask { (probe.index, try await collectionAvailability(in: probe.id)) }
+                }
+            }
+            return result
+        }
+        for (index, available) in availability {
+            libraries[index].hasCollections = available
         }
         return libraries
+    }
+
+    private func collectionAvailability(in libraryID: String) async throws -> Bool? {
+        do {
+            return try await collectionDirectoryHasItems(in: libraryID)
+        } catch {
+            let failure = (error as? AppError) ?? .invalidResponse
+            if Task.isCancelled || error is CancellationError || failure == .cancelled {
+                throw CancellationError()
+            }
+            PlozzLog.networking.error(
+                "Collection availability failed provider=\(kind.rawValue) error=\(HandoffDiagnostics.errorCode(failure))"
+            )
+            return nil
+        }
     }
 
     public func libraryHubs(libraryID: String, kind: MediaItemKind, limit: Int) async throws -> [LibrarySection] {
@@ -195,7 +229,7 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
     ) async throws -> [MediaItem] {
         guard limit > 0 else { return [] }
         guard separateNextUp else {
-            return try await continueWatching(limit: limit, inLibraries: libraryIDs)
+            return try await historyItems(limit: limit, inLibraries: libraryIDs, forHome: true)
         }
         let parents: [String?] = libraryIDs.map {
             $0.filter { $0 != collectionDirectoryID }.map(Optional.some)
@@ -220,7 +254,7 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
         let items = try await client.nextUpItems(
             userID: session.userID, limit: limit, parentID: libraryID
         )
-        return items.map(map(item:))
+        return items.map { ContinueWatchingPolicy.presentingNextUp(map(item: $0)) }
     }
 
     /// Continue Watching = in-progress items (`/Items/Resume`) followed by the
@@ -240,7 +274,11 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
     }
 
     public func continueWatching(limit: Int, includeSeriesRecency: Bool) async throws -> [MediaItem] {
-        let outcome = try await continueWatchingDTOs(limit: limit, parentID: nil)
+        try await historyItems(limit: limit, includeSeriesRecency: includeSeriesRecency, forHome: false)
+    }
+
+    private func historyItems(limit: Int, includeSeriesRecency: Bool, forHome: Bool) async throws -> [MediaItem] {
+        let outcome = try await continueWatchingDTOs(limit: limit, parentID: nil, forHome: forHome)
         guard outcome.successfulEndpointCount > 0,
               !outcome.items.isEmpty || outcome.firstError == nil else {
             throw outcome.firstError ?? AppError.invalidResponse
@@ -254,9 +292,9 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
         // must be able to survive the `limit` cut on its stamped recency rather than
         // being dropped merely because in-progress Resume items filled the limit
         // first (r6-jf-precap).
-        let stamped = merged.map(map(item:)).map { stampingSeriesRecency($0, using: seriesDates) }
+        let stamped = merged.map { historyItem($0, outcome: outcome, seriesDates: seriesDates) }
         logContinueWatchingFeed(merged, endpoint: "Items/Resume + Shows/NextUp")
-        let ordered = orderedByEffectiveRecency(stamped)
+        let ordered = orderedByEffectiveRecency(forHome ? stamped.filter(ContinueWatchingPolicy.admits) : stamped)
         return limit == Int.max ? ordered : Array(ordered.prefix(limit))
     }
 
@@ -275,6 +313,14 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
         let dates = try await seriesLastPlayedDatesBestEffort(for: episodes)
         let stamped = episodes.map(map(item:)).map { stampingSeriesRecency($0, using: dates) }
         return orderedByEffectiveRecency(stamped).first
+    }
+
+    public func firstEpisodeAirDate(inSeries seriesID: String) async throws -> Date? {
+        let episode = try await client.firstSeasonEpisode(userID: session.userID, seriesID: seriesID)
+        guard let episode, episode.Type == "Episode", episode.SeriesId == seriesID,
+              episode.ParentIndexNumber == 1, episode.IndexNumber == 1,
+              episode.LocationType == "FileSystem" else { return nil }
+        return MediaItem.calendarDayReleaseDate(snapping: Self.parseDate(episode.PremiereDate))
     }
 
     public func seriesProviderIDs(for seriesIDs: [String]) async throws -> [String: [String: String]] {
@@ -348,16 +394,29 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
 
     private struct ContinueWatchingDTOOutcome {
         let items: [BaseItemDto]
+        let nextUpIDs: Set<String>
         let successfulEndpointCount: Int
         let firstError: AppError?
     }
 
+    private func historyItem(
+        _ dto: BaseItemDto, outcome: ContinueWatchingDTOOutcome, seriesDates: [String: Date]
+    ) -> MediaItem {
+        let item = map(item: dto)
+        return stampingSeriesRecency(
+            outcome.nextUpIDs.contains(dto.Id) ? ContinueWatchingPolicy.presentingNextUp(item) : item,
+            using: seriesDates
+        )
+    }
+
     /// Fetches the two server-owned Continue Watching feeds independently.
-    /// Resume wins duplicate ids because it carries the playback position.
+    /// Raw history keeps Resume's position. Home can prefer an independently
+    /// earned Next Up card over a brief resume of the same episode.
     private func continueWatchingDTOs(
         limit: Int,
         parentID: String?,
-        seriesID: String? = nil
+        seriesID: String? = nil,
+        forHome: Bool = false
     ) async throws -> ContinueWatchingDTOOutcome {
         async let resumeTask = client.resumeItems(
             userID: session.userID,
@@ -405,13 +464,23 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
         }
 
         var seen = Set<String>()
-        let merged = (resume + nextUp).filter { seen.insert($0.Id).inserted }
+        let nextUpIDs: Set<String> = forHome ? Set(nextUp.map(\.Id)) : []
+        // Prefer useful resume progress, but not a brief play over the same
+        // episode independently returned by the non-resumable Next Up feed.
+        let preferredResume = resume.filter { dto in
+            !nextUpIDs.contains(dto.Id) || !ContinueWatchingPolicy.isBriefResume(
+                JellyfinTicks.seconds(fromTicks: dto.UserData?.PlaybackPositionTicks),
+                duration: JellyfinTicks.seconds(fromTicks: dto.RunTimeTicks)
+            )
+        }
+        let merged = (preferredResume + nextUp).filter { seen.insert($0.Id).inserted }
         let scope = parentID == nil ? "account" : seriesID == nil ? "library" : "series"
         PlozzLog.networking.info(
             "\(kind.rawValue) history scope=\(scope) resume=\(resume.count) nextUp=\(nextUp.count) successfulFeeds=\(successfulEndpointCount)/2 items=\(merged.count)"
         )
         return ContinueWatchingDTOOutcome(
             items: merged,
+            nextUpIDs: nextUpIDs,
             successfulEndpointCount: successfulEndpointCount,
             firstError: firstError
         )
@@ -441,7 +510,7 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
 
     /// Best-effort map of `seriesID → series last-played date`, used to stamp
     /// NextUp episodes with their series' true recency. Only series referenced by
-    /// this feed are fetched, in bounded batches, so an exhaustive Continue
+    /// this feed are fetched, with at most four concurrent requests, so an exhaustive Continue
     /// Watching load never becomes an exhaustive library scan.
     private func seriesLastPlayedDatesBestEffort(
         for items: [BaseItemDto]
@@ -476,36 +545,43 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
             result[dto.Id] = date
         }
         let missing = seriesIDs.filter { result[$0] == nil }
-        for start in stride(from: 0, to: missing.count, by: 4) {
+        let dates = try await withThrowingTaskGroup(of: (String, Date?).self) { group in
             try Task.checkCancellation()
-            let batch = missing[start..<min(start + 4, missing.count)]
-            let dates = try await withThrowingTaskGroup(of: (String, Date?).self) { group in
-                for seriesID in batch {
-                    group.addTask {
-                        do {
-                            let episode = try await client.lastPlayedEpisode(userID: session.userID, seriesID: seriesID)
-                            return (seriesID, Self.parseDate(episode?.UserData?.LastPlayedDate))
-                        } catch let error as AppError where error == .cancelled {
-                            throw error
-                        } catch is CancellationError {
-                            throw CancellationError()
-                        } catch {
-                            PlozzLog.networking.error(
-                                "Continue Watching episode-recency lookup failed; keeping undated Next Up: \(String(describing: error))"
-                            )
-                            return (seriesID, nil)
-                        }
-                    }
-                }
-                var dates: [String: Date] = [:]
-                for try await (seriesID, date) in group {
-                    dates[seriesID] = date
-                }
-                return dates
+            var next = min(4, missing.count)
+            for seriesID in missing.prefix(next) {
+                group.addTask { try await lastPlayedDate(forSeriesID: seriesID) }
             }
-            result.merge(dates) { existing, _ in existing }
+            var dates: [String: Date] = [:]
+            for try await (seriesID, date) in group {
+                try Task.checkCancellation()
+                dates[seriesID] = date
+                if next < missing.count {
+                    let seriesID = missing[next]
+                    next += 1
+                    group.addTask { try await lastPlayedDate(forSeriesID: seriesID) }
+                }
+            }
+            return dates
         }
+        result.merge(dates) { existing, _ in existing }
         return result
+    }
+
+    private func lastPlayedDate(forSeriesID seriesID: String) async throws -> (String, Date?) {
+        do {
+            let episode = try await client.lastPlayedEpisode(userID: session.userID, seriesID: seriesID)
+            return (seriesID, Self.parseDate(episode?.UserData?.LastPlayedDate))
+        } catch let error as AppError where error == .cancelled {
+            throw error
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+            PlozzLog.networking.error(
+                "Continue Watching episode-recency lookup failed; keeping undated Next Up: \(String(describing: error))"
+            )
+            return (seriesID, nil)
+        }
     }
 
     /// Stamps a Continue Watching item that carries no play timestamp of its own —
@@ -587,9 +663,13 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
     /// stamp the result. `nil` keeps the fast unscoped feed (used when the user
     /// has hidden nothing on this account). An empty scope never fetches history.
     public func continueWatching(limit: Int, inLibraries libraryIDs: [String]?) async throws -> [MediaItem] {
+        try await historyItems(limit: limit, inLibraries: libraryIDs, forHome: false)
+    }
+
+    private func historyItems(limit: Int, inLibraries libraryIDs: [String]?, forHome: Bool) async throws -> [MediaItem] {
         guard limit > 0 else { return [] }
         guard let libraryIDs = libraryIDs?.filter({ $0 != collectionDirectoryID }) else {
-            return try await continueWatching(limit: limit)
+            return try await historyItems(limit: limit, includeSeriesRecency: true, forHome: forHome)
         }
         guard !libraryIDs.isEmpty else { return [] }
 
@@ -599,31 +679,22 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
         // Home load fast without swamping either.
         let limiter = ConcurrencyLimiter(limit: 4)
         let perLibrary: [ContinueWatchingDTOOutcome] = try await withThrowingTaskGroup(
-            of: (Int, [BaseItemDto], Int, AppError?).self
+            of: (Int, ContinueWatchingDTOOutcome).self
         ) { group in
             for (index, libraryID) in libraryIDs.enumerated() {
                 group.addTask {
                     try await limiter.run {
                         let outcome = try await continueWatchingDTOs(
                             limit: limit,
-                            parentID: libraryID
+                            parentID: libraryID, forHome: forHome
                         )
-                        return (
-                            index,
-                            outcome.items,
-                            outcome.successfulEndpointCount,
-                            outcome.firstError
-                        )
+                        return (index, outcome)
                     }
                 }
             }
             var byIndex: [Int: ContinueWatchingDTOOutcome] = [:]
-            for try await (index, items, successfulEndpointCount, firstError) in group {
-                byIndex[index] = ContinueWatchingDTOOutcome(
-                    items: items,
-                    successfulEndpointCount: successfulEndpointCount,
-                    firstError: firstError
-                )
+            for try await (index, outcome) in group {
+                byIndex[index] = outcome
             }
             return libraryIDs.indices.compactMap { byIndex[$0] }
         }
@@ -645,8 +716,10 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
         var seen = Set<String>()
         var result: [MediaItem] = []
         for (libraryID, outcome) in zip(libraryIDs, perLibrary) {
-            for dto in outcome.items where seen.insert(dto.Id).inserted {
-                result.append(stampingSeriesRecency(map(item: dto).taggingLibrary(libraryID), using: seriesDates))
+            for dto in outcome.items {
+                let item = historyItem(dto, outcome: outcome, seriesDates: seriesDates)
+                guard !forHome || ContinueWatchingPolicy.admits(item), seen.insert(dto.Id).inserted else { continue }
+                result.append(item.taggingLibrary(libraryID))
             }
         }
         logContinueWatchingFeed(
@@ -864,11 +937,33 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
     }
 
     public func children(of itemID: String) async throws -> [MediaItem] {
-        let children = try await client.children(
-            userID: session.userID,
-            parentID: itemID
-        ).map(map(item:))
-        return Self.canonicalChildOrder(children)
+        try await episodeListing(containerID: itemID, seriesID: nil).items
+    }
+
+    public func episodes(inSeason seasonID: String, ofSeries seriesID: String) async throws -> [MediaItem] {
+        try await episodeListing(containerID: seasonID, seriesID: seriesID).items
+    }
+
+    public func episodeListing(containerID: String, seriesID: String?) async throws -> EpisodeChildListing {
+        let response: [BaseItemDto]
+        let origin: EpisodeRailDiagnostic.List.Origin
+        if kind == .jellyfin, let seriesID {
+            response = try await client.episodes(userID: session.userID, seriesID: seriesID, seasonID: containerID)
+            origin = .seasonRequest
+        } else {
+            response = try await client.children(userID: session.userID, parentID: containerID)
+            origin = .childrenRequest
+        }
+        var returnedEpisodes = 0
+        let children = response.compactMap { dto -> MediaItem? in
+            let child = map(item: dto)
+            if child.kind == .episode { returnedEpisodes += 1 }
+            return child.isMetadataOnlyEpisode ? nil : child
+        }
+        return EpisodeChildListing(
+            items: origin == .seasonRequest ? children : Self.canonicalChildOrder(children),
+            evidence: .init(origin: origin, returnedEpisodes: returnedEpisodes)
+        )
     }
 
     /// Emby and Jellyfin can apply `SortName` differently (e.g. Episode 10 before
@@ -984,6 +1079,7 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
     }
 
     public func items(in containerID: String, kind: MediaItemKind, page: PageRequest) async throws -> MediaPage {
+        if page.sort.field == .lastEpisodeDateAdded && kind != .series { throw AppError.invalidResponse }
         if containerID == collectionDirectoryID {
             guard kind == .collection, page.filters.isEmpty else { throw AppError.invalidResponse }
             return try await collections(in: containerID, page: page)
@@ -1280,6 +1376,7 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
         switch kind {
         case .movie: return (true, ["Movie"])
         case .series: return (true, ["Series"])
+        case .mixedLibrary: return (true, ["Movie", "Series"])
         case .episode: return (true, ["Episode"])
         default: return (false, [])
         }
@@ -1289,13 +1386,39 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
 
     public func search(query: String, limit: Int) async throws -> [MediaItem] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return [] }
-        return try await client.searchItems(
+        guard !trimmed.isEmpty, limit > 0 else { return [] }
+        return try await searchCandidates(trimmed, parentID: nil, limit: limit)
+    }
+
+    private func searchCandidates(_ query: String, parentID: String?, limit: Int) async throws -> [MediaItem] {
+        let broad = try await client.searchItems(
             userID: session.userID,
-            searchTerm: trimmed,
+            searchTerm: query,
             includeItemTypes: ["Movie", "Series", "Episode"],
-            limit: limit
-        ).map(map(item:))
+            limit: limit, parentID: parentID
+        ).map { map(item: $0).taggingLibrary(parentID) }
+        guard broad.count >= limit else { return broad }
+        var candidates = broad
+        var seen = Set(broad.map(\.id))
+        // A whole page of episodes (or one prolific kind) is not evidence that
+        // no film/series matches. Never widen a scoped request beyond its parent.
+        for (kind, type) in [(MediaItemKind.movie, "Movie"), (.series, "Series")]
+            where !broad.contains(where: {
+                $0.kind == kind && $0.title.localizedCaseInsensitiveCompare(query) == .orderedSame
+            }) {
+            try Task.checkCancellation()
+            do {
+                let extra = try await client.searchItems(userID: session.userID, searchTerm: query,
+                                                        includeItemTypes: [type], limit: limit, parentID: parentID)
+                candidates += extra.filter { seen.insert($0.Id).inserted }.map { map(item: $0).taggingLibrary(parentID) }
+            } catch {
+                guard !Task.isCancelled, !(error is CancellationError),
+                      (error as? AppError)?.interruptsAccountReads != true,
+                      (error as? AppError)?.deniesLibraryAccess != true else { throw error }
+                PlozzLog.networking.debug("MediaBrowser typed search unavailable; retaining scoped search results.")
+            }
+        }
+        return Array(LibrarySearchQuery(query).ranked(candidates).prefix(limit))
     }
 
     /// Jellyfin search can't exclude a library and its results carry no library
@@ -1307,33 +1430,37 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
     public func search(query: String, limit: Int, excludingLibraries disabledLibraryIDs: [String]) async throws -> [MediaItem] {
         guard !disabledLibraryIDs.isEmpty else { return try await search(query: query, limit: limit) }
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return [] }
+        guard !trimmed.isEmpty, limit > 0 else { return [] }
 
         let disabled = Set(disabledLibraryIDs)
         let enabled = try await libraries().filter { !$0.isServerCollectionDirectory }
             .map(\.id).filter { !disabled.contains($0) }
         guard !enabled.isEmpty else { return [] }
 
-        let userID = session.userID
-        let client = self.client
         let limiter = ConcurrencyLimiter(limit: 4)
-        let perLibrary: [[BaseItemDto]] = await withTaskGroup(of: (Int, [BaseItemDto]).self) { group in
+        let perLibrary: [[MediaItem]] = try await withThrowingTaskGroup(of: (Int, Result<[MediaItem], AppError>).self) { group in
             for (index, libraryID) in enabled.enumerated() {
                 group.addTask {
-                    await limiter.run {
-                        let hits = (try? await client.searchItems(
-                            userID: userID,
-                            searchTerm: trimmed,
-                            includeItemTypes: ["Movie", "Series", "Episode"],
-                            limit: limit,
-                            parentID: libraryID
-                        )) ?? []
-                        return (index, hits)
+                    try await limiter.run {
+                        do {
+                            return (index, .success(try await searchCandidates(trimmed, parentID: libraryID, limit: limit)))
+                        } catch let error as AppError where !error.deniesLibraryAccess && !error.interruptsAccountReads {
+                            return (index, .failure(error))
+                        }
                     }
                 }
             }
-            var byIndex: [Int: [BaseItemDto]] = [:]
-            for await (index, items) in group { byIndex[index] = items }
+            var byIndex: [Int: [MediaItem]] = [:]
+            var failure: AppError?
+            for try await (index, outcome) in group {
+                switch outcome {
+                case let .success(items): byIndex[index] = items
+                case let .failure(error):
+                    PlozzLog.networking.debug("One enabled MediaBrowser library could not be searched.")
+                    failure = error
+                }
+            }
+            if byIndex.isEmpty, let failure { throw failure }
             return enabled.indices.compactMap { byIndex[$0] }
         }
 
@@ -1343,13 +1470,12 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
         var result: [MediaItem] = []
         let maxCount = perLibrary.map(\.count).max() ?? 0
         for offset in 0..<maxCount {
-            for (libIndex, dtos) in perLibrary.enumerated() where offset < dtos.count {
-                let dto = dtos[offset]
-                guard seen.insert(dto.Id).inserted else { continue }
-                result.append(map(item: dto).taggingLibrary(enabled[libIndex]))
+            for items in perLibrary where offset < items.count {
+                let item = items[offset]
+                if seen.insert(item.id).inserted { result.append(item) }
             }
         }
-        return Array(result.prefix(limit))
+        return Array(LibrarySearchQuery(trimmed).ranked(result).prefix(limit))
     }
 
     // MARK: Playback
@@ -1419,18 +1545,14 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
         var info = initialInfo
         var streaming = streaming
         try validateStreamingDecision(info)
-        // Prefer the explicitly chosen source; fall back to the server default.
-        guard var source = Self.selectSource(mediaSourceID, in: info.MediaSources) else {
-            if streaming != nil { throw StreamingQualityError.sourceUnavailable }
+        guard var source = Self.selectSource(mediaSourceID, for: itemID, in: info.MediaSources) else {
+            PlozzLog.playback.error("The server did not return a playable matching source.")
+            if streaming != nil || !info.MediaSources.isEmpty { throw StreamingQualityError.sourceUnavailable }
             throw AppError.notFound
-        }
-        if let mediaSourceID, source.Id != mediaSourceID {
-            PlozzLog.playback.error("Streaming quality negotiation returned a different media source.")
-            throw StreamingQualityError.sourceUnavailable
         }
         if let options = streaming {
             let tracks = (source.MediaStreams ?? detail.MediaStreams ?? []).filter { $0.Type == "Audio" }.map(map(stream:))
-            streaming?.audioTrack = options.selectedAudio(in: tracks)
+            streaming?.audioTrack = options.selectedAudio(in: tracks, sourceID: source.Id)
             let subtitles = (source.MediaStreams ?? detail.MediaStreams ?? []).filter { $0.Type == "Subtitle" }.map(map(stream:))
             let selected = options.selectedSubtitle(in: subtitles)
             streaming?.subtitleTrack = selected
@@ -1457,7 +1579,7 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
             pendingSessionID = info.PlaySessionId
             try Task.checkCancellation()
             try validateStreamingDecision(info)
-            guard let converted = Self.selectSource(source.Id ?? mediaSourceID, in: info.MediaSources),
+            guard let converted = Self.selectSource(source.Id ?? mediaSourceID, for: itemID, in: info.MediaSources),
                   converted.Id == source.Id, converted.TranscodingUrl != nil else {
                 PlozzLog.playback.error("Server did not provide the requested bounded transcode.")
                 throw StreamingQualityError.unavailable
@@ -1470,7 +1592,7 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
         }
         if let streaming, source.TranscodingUrl != nil {
             source.TranscodingUrl = try source.boundedTranscodingURL(
-                streaming, supportsHEVC: client.canRequestHEVC, forceVideoTranscode: mustConvert
+                streaming, supportsHEVC: client.canRequestHEVC, forceVideoTranscode: mustConvert, provider: kind
             )
         }
 
@@ -1520,7 +1642,7 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
                 mode: .remux
             ) {
                 if remuxInfo.streamingError == nil,
-                   let remuxSource = Self.selectSource(selectedSourceID, in: remuxInfo.MediaSources),
+                   let remuxSource = Self.selectSource(selectedSourceID, for: itemID, in: remuxInfo.MediaSources),
                    remuxSource.Id == source.Id, remuxSource.TranscodingUrl != nil {
                     if let previousSession = pendingSessionID, previousSession != remuxInfo.PlaySessionId {
                         await releaseStreamingEncoding(previousSession)
@@ -1667,6 +1789,7 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
             sourceFileName: PlaybackRequest.sourceFileName(from: originalSource.Path)
                 ?? PlaybackRequest.sourceFileName(from: originalSource.Name)
         )
+        request.audioSourceID = originalSource.Id
         request.burnedInSubtitleTrackID = source.burnedInSubtitleTrackID
         request.serverDecision = source.playbackServerDecision(clientMaxBitrate: streaming?.quality.maximumBitrate)
         request.chapters = MediaChapter.normalized((detail.Chapters ?? []).enumerated().compactMap { index, chapter -> MediaChapter? in
@@ -1741,14 +1864,13 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
         return .plexBIF(resource: .authenticatedHTTP(locator))
     }
 
-    /// Picks the requested source by id, falling back to the server's first
-    /// (default) source when no id was supplied or it isn't present in the
-    /// response. Keeps version selection robust if a server reorders sources.
-    static func selectSource(_ mediaSourceID: String?, in sources: [MediaSourceInfo]) -> MediaSourceInfo? {
-        if let mediaSourceID, let match = sources.first(where: { $0.Id == mediaSourceID }) {
-            return match
+    private static func selectSource(
+        _ mediaSourceID: String?, for itemID: String, in sources: [MediaSourceInfo]
+    ) -> MediaSourceInfo? {
+        sources.first { source in
+            (mediaSourceID == nil || source.Id == mediaSourceID)
+                && !isUnavailablePlaceholder(source, itemID: itemID)
         }
-        return sources.first
     }
 
     /// Builds a provider-agnostic `TrickplayManifest` from Jellyfin's per-source,
@@ -2125,8 +2247,18 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
         guard let path = artworkPath(persistedURL) else { return nil }
         guard MediaProviderURLIdentity.isJellyfinArtworkResourcePath(path)
         else { return nil }
+        let baseURL: URL
+        let token: String
+        if let connectionToken = client.embyConnectionToken {
+            guard let resolved = connectionToken.current, let confirmed = client.addressResolver?.confirmed else { return nil }
+            baseURL = confirmed
+            token = resolved
+        } else {
+            baseURL = client.baseURL
+            token = session.accessToken
+        }
         guard var components = URLComponents(
-            url: client.baseURL,
+            url: baseURL,
             resolvingAgainstBaseURL: false
         ) else { return nil }
         var basePath = components.path
@@ -2152,7 +2284,7 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
         }
         query.append(URLQueryItem(
             name: "api_key",
-            value: session.accessToken
+            value: token
         ))
         components.queryItems = query
         return components.url
@@ -2814,6 +2946,7 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
             id: dto.Index,
             kind: isSubtitle ? .subtitle : .audio,
             displayTitle: TrackLabeling.trackDisplayTitle(title, sourceTitles: [dto.Title]),
+            sourceTitle: dto.Title,
             language: dto.Language,
             codec: dto.Codec,
             profile: isSubtitle ? nil : MediaSourceMetadata.audioProfile(
@@ -2826,7 +2959,8 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
                 || TrackLabeling.isHearingImpaired(dto.Title)
                 || TrackLabeling.isHearingImpaired(dto.DisplayTitle),
             isImageBasedSubtitle: isSubtitle
-                && !(dto.IsTextSubtitleStream ?? isTextSubtitleCodec(dto.Codec))
+                && !(dto.IsTextSubtitleStream ?? isTextSubtitleCodec(dto.Codec)),
+            isExternal: isSubtitle && dto.IsExternal == true
         )
     }
 
@@ -2854,6 +2988,7 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
             displayTitle: TrackLabeling.trackDisplayTitle(
                 dto.DisplayTitle ?? dto.Language ?? dto.Codec ?? "Track \(dto.Index)", sourceTitles: [dto.Title]
             ),
+            sourceTitle: dto.Title,
             language: dto.Language,
             codec: dto.Codec,
             isDefault: dto.IsDefault ?? false,
@@ -2941,11 +3076,13 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
         }
     }
 
-    private static func kind(forCollectionType type: String?) -> MediaItemKind {
-        switch type {
+    private func libraryKind(for view: BaseItemDto) -> MediaItemKind {
+        switch view.CollectionType?.lowercased() {
         case "movies": return .movie
         case "tvshows": return .series
         case "boxsets": return .collection
+        case nil, "", "mixed":
+            return kind == .emby && view.Type == "CollectionFolder" ? .mixedLibrary : .folder
         default: return .folder
         }
     }

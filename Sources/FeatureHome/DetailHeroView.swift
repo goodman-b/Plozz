@@ -88,7 +88,7 @@ struct DetailHeroView: View, Equatable {
     @Environment(HeroBackgroundSettingsModel.self) private var heroBackground
     @Environment(\.detailHeaderSettings) private var detailHeaderSettings
     @Environment(\.discPlaybackDefault) private var discPlaybackDefault
-    @Environment(\.plozzAppTextScale) private var appTextScale
+    @Environment(\.plozzHeroBaseTextScale) private var appTextScale
     @Environment(\.plozzArtworkPolicy) private var artworkPolicy
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.seasonRequestContextID) private var seasonRequestContextID
@@ -444,6 +444,10 @@ struct DetailHeroView: View, Equatable {
         PlozzTypography.scale(local: headerRatingPreferences.textSize.scale, app: appTextScale)
     }
 
+    private var metadataScale: CGFloat {
+        PlozzTypography.heroMetadataScale(local: headerRatingPreferences.textSize.scale, app: appTextScale)
+    }
+
     // MARK: - Visible item actions (discoverability)
 
     /// The subject of watched-state actions: the play target when it differs from
@@ -548,12 +552,12 @@ struct DetailHeroView: View, Equatable {
     /// button: there is nothing to press.
     @ViewBuilder
     private func scheduleBadge(_ text: LocalizedStringResource) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 14 * textScale, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 14 * metadataScale, style: .continuous)
         Text(text)
-            .font(.system(size: PlozzTypography.heroSchedule.scaled(by: textScale).pointSize, weight: .semibold))
+            .font(.system(size: PlozzTypography.heroSchedule.scaled(by: metadataScale).pointSize, weight: .semibold))
             .foregroundStyle(Color.primary)
-            .padding(.horizontal, 18 * textScale)
-            .padding(.vertical, 10 * textScale)
+            .padding(.horizontal, 18 * metadataScale)
+            .padding(.vertical, 10 * metadataScale)
             .background {
                 if #available(tvOS 26.0, *) {
                     shape.fill(.regularMaterial)
@@ -562,7 +566,7 @@ struct DetailHeroView: View, Equatable {
                 }
             }
             .overlay {
-                shape.stroke(Color.primary.opacity(0.16), lineWidth: textScale)
+                shape.stroke(Color.primary.opacity(0.16), lineWidth: metadataScale)
             }
             .padding(.bottom, 6)
             .contentTransition(.opacity)
@@ -877,7 +881,7 @@ struct DetailHeroView: View, Equatable {
                 HeroLogoArtwork(
                     references: backdrop.artworkReferences(for: .logo),
                     asyncFallbackURL: tmdbLogoFallback,
-                    displayedArtworkID: "detail:\(backdrop.id)",
+                    displayedArtworkID: "detail:\(backdrop.stablePresentationID)",
                     // Cap the WIDTH as well as the height, matching the Home hero.
                     // With only a height cap a wide, short wordmark fits against an
                     // unbounded width and then floats inside the full 200pt frame,
@@ -914,7 +918,7 @@ struct DetailHeroView: View, Equatable {
                !isYearOnlySubtitle(subtitle),
                item.kind != .episode {
                 Text(subtitle)
-                    .font(.system(size: 26 * textScale, weight: .medium))
+                    .font(.system(size: 26 * metadataScale, weight: .medium))
                     .plozzForeground(.secondary)
                     .lineLimit(1)
                     .contentTransition(.opacity)
@@ -937,19 +941,19 @@ struct DetailHeroView: View, Equatable {
             // subtitle above — an always-present container costs a spacing gap even
             // with nothing in it.
             if heroRatingBadge != nil || !genreParts.isEmpty {
-                HStack(alignment: .center, spacing: 16 * textScale) {
+                HStack(alignment: .center, spacing: 16 * metadataScale) {
                     if let badge = heroRatingBadge {
                         MediaBadgeChip(badge: badge)
                     }
                     if !genreParts.isEmpty {
                         Text(genreParts.joined(separator: "  ·  "))
-                            .font(.system(size: PlozzTypography.heroMetadata.scaled(by: textScale).pointSize, weight: .medium))
+                            .font(.system(size: PlozzTypography.heroMetadata.scaled(by: metadataScale).pointSize, weight: .medium))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
                             .contentTransition(.opacity)
                     }
                 }
-                .environment(\.metadataTextScale, textScale)
+                .environment(\.metadataTextScale, metadataScale)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .detailEntranceStage(.metadata)
             }
@@ -981,7 +985,7 @@ struct DetailHeroView: View, Equatable {
                             familyGuidanceAge: heroFamilyGuidanceAge,
                             featureBadges: featureBadges
                         )
-                        .environment(\.metadataTextScale, textScale)
+                        .environment(\.metadataTextScale, metadataScale)
                     }
                 }
                 .detailEntranceStage(.metadata)
@@ -1123,7 +1127,7 @@ struct DetailHeroView: View, Equatable {
             // opposite the text instead.
             if !presentsEpisodeStill {
                 heroBackdrop()
-                    .heroArtworkSource(id: "detail:\(backdrop.id)")
+                    .heroArtworkSource(id: "detail:\(backdrop.stablePresentationID)")
                     // Re-key on the backdrop identity so a server switch (the only
                     // thing that changes the backdrop — episode focus deliberately
                     // keeps the show-level backdrop) cross-fades the old artwork out
@@ -1139,7 +1143,7 @@ struct DetailHeroView: View, Equatable {
         // compositor lift as the left-side hero content.
         .overlay(alignment: .bottomTrailing) {
             if showsCreditColumn {
-                VStack(alignment: .leading, spacing: 8 * textScale) {
+                VStack(alignment: .leading, spacing: 8 * metadataScale) {
                     if !animeStudioValues.isEmpty {
                         DetailHeroCreditLine(
                             label: "Studio",
@@ -1164,7 +1168,7 @@ struct DetailHeroView: View, Equatable {
                         )
                     }
                 }
-                .font(.system(size: PlozzTypography.heroCredit.scaled(by: textScale).pointSize, weight: .semibold))
+                .font(.system(size: PlozzTypography.heroCredit.scaled(by: metadataScale).pointSize, weight: .semibold))
                 .multilineTextAlignment(.leading)
                 .frame(maxWidth: Self.creditColumnWidth, alignment: .trailing)
                 .shadow(color: .black.opacity(colorScheme == .light ? 0.22 : 0.55), radius: 5, y: 1)
@@ -1350,22 +1354,25 @@ struct DetailHeroView: View, Equatable {
     }
 
     /// The episode's own 16:9 still, inset opposite the text on an episode page.
-    /// Uses the same artwork chain and spoiler policy as the episode cards, so an
-    /// unwatched episode's frame is blurred here exactly as it is in a rail.
+    /// Shares the rail's prepared thumbnail, including its spoiler-safe alternative.
     @ViewBuilder
     private func episodeStill() -> some View {
         let width = Self.screenWidth * 0.40
+        let source = EpisodeArtworkSource(
+            item: item, spoilerSettings: spoilerSettings, policy: artworkPolicy.forArea(.episodes)
+        )
         FallbackAsyncImage(
-            references: item.artworkReferences(for: .episodeThumbnail),
+            references: source.references,
             variant: .landscapeCard,
-            asyncFallbackURL: episodeStillFallback,
-            pinIdentity: item.stablePresentationID
+            artworkPolicy: source.policy,
+            asyncFallbackURL: source.fallbackURL,
+            pinIdentity: source.pinIdentity
         ) {
             MediaArtworkPlaceholder(
                 symbol: .init(for: item), cornerRadius: PlozzMetrics.standard.landscapeCardCornerRadius
             )
         }
-        .blur(radius: spoilerSettings.shouldHideThumbnail(for: item) ? 28 : 0)
+        .blur(radius: source.treatment == .blurred ? 28 : 0)
         .frame(width: width, height: width * 9 / 16)
         .clipShape(
             RoundedRectangle(
@@ -1377,12 +1384,6 @@ struct DetailHeroView: View, Equatable {
         .id(item.id)
         .transition(.opacity)
         .accessibilityHidden(true)
-    }
-
-    /// Resolves a still from the external artwork router when the server has none.
-    private var episodeStillFallback: (@Sendable () async -> URL?)? {
-        let snapshot = item
-        return { await ArtworkRouter.shared.artworkURL(.thumbnail, for: snapshot) }
     }
 
     /// The full-bleed backdrop image with its legibility scrim and bottom
@@ -1408,6 +1409,8 @@ struct DetailHeroView: View, Equatable {
             references: ladder,
             asyncFallbackURL: tmdbBackdropFallback,
             itemID: backdrop.id,
+            artworkIdentity: backdrop.stablePresentationID,
+            lookupIdentity: MetadataQuery(backdrop).seriesScoped.enrichmentCacheKey,
             width: Self.screenWidth,
             height: Self.screenHeight * heroHeightFraction,
             scrimTone: scrimTone,
@@ -1966,7 +1969,7 @@ struct DetailHeroView: View, Equatable {
                     seriesBreadcrumb(show, action: action)
                 } else {
                     Text(show)
-                        .font(.system(size: 30 * textScale, weight: .semibold))
+                        .font(.system(size: 30 * metadataScale, weight: .semibold))
                         .plozzForeground(.secondary)
                         .lineLimit(1)
                 }
@@ -2038,7 +2041,7 @@ struct DetailHeroView: View, Equatable {
     /// when pinned) and its TMDb id when that id refers to the show itself; for an
     /// episode/season backdrop it queries by series title. Inert without a token.
     private var tmdbBackdropFallback: (@Sendable () async -> URL?)? {
-        DetailBackdropArtwork.fallback(for: backdrop, isDiscoveryItem: isDiscoveryItem)
+        MediaArtworkSource.heroFallback(for: backdrop, placement: .detailBackdrop, language: artworkPolicy.artworkLanguage)
     }
 
     /// Last-resort title art for the hero: look the show/movie up on TMDb and use
@@ -2047,7 +2050,7 @@ struct DetailHeroView: View, Equatable {
     private var tmdbLogoFallback: HeroLogoFallback? {
         let source = backdrop
         switch source.kind {
-        case .folder, .collection, .unknown:
+        case .mixedLibrary, .folder, .collection, .unknown:
             return nil
         default:
             break
@@ -2259,6 +2262,8 @@ private struct SeriesDetailHeroBackdrop: View {
     let references: [ArtworkReference]
     let asyncFallbackURL: (@Sendable () async -> URL?)?
     let itemID: String
+    let artworkIdentity: String
+    let lookupIdentity: String
     let width: CGFloat
     let height: CGFloat
     let scrimTone: Color
@@ -2280,7 +2285,8 @@ private struct SeriesDetailHeroBackdrop: View {
             verticalOffset: 0,
             ignoresOverscan: false,
             stillImageOpacity: showsTrailer ? 0 : 1,
-            pinIdentity: "detail:\(itemID)"
+            pinIdentity: "detail:\(artworkIdentity)",
+            lookupIdentity: lookupIdentity
         ) {
             if showsTrailer {
                 ZStack {

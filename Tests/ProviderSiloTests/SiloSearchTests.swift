@@ -172,7 +172,7 @@ extension SiloProviderTests {
         XCTAssertEqual(items.map(\.libraryID), ["1", "2"])
         let requests = await http.requests.filter { $0.path == "/api/v2/catalog" }
         XCTAssertEqual(requests.map { $0.value(for: "library_id") }, ["1", "2"])
-        XCTAssertEqual(requests.map { $0.value(for: "limit") }, ["3", "2"])
+        XCTAssertEqual(requests.map { $0.value(for: "limit") }, ["3", "3"])
     }
 
     func testSearchKeepsCursorPageSizeWhenServerReturnsAShortPage() async throws {
@@ -205,17 +205,17 @@ extension SiloProviderTests {
         XCTAssertEqual(requests.map { $0.value(for: "limit") }, ["200", "200"])
     }
 
-    func testSearchStopsAtLimitWithoutRequestingAnotherLibrary() async throws {
+    func testMovieMatchesCannotCrowdALaterTVLibraryOutOfSearch() async throws {
         let raw = try credential().encoded()
-        let http = SiloSearchHTTP(catalogs: ["1": searchCards(count: 5), "2": searchCards(count: 5)])
+        let show = #"{"content_id":"series-tvdb-7","type":"series","title":"Movie Stars"}"#
+        let http = SiloSearchHTTP(catalogs: ["1": searchCards(count: 45), "2": [show]])
         let provider = try SiloProvider(context: context(raw), credentials: SiloCredentialStub(raw), http: http)
 
-        let items = try await provider.search(query: "Movie", limit: 2)
+        let items = try await provider.search(query: "Movie", limit: 40)
 
-        XCTAssertEqual(items.count, 2)
-        let requests = await http.requests.filter { $0.path == "/api/v2/catalog" }
-        XCTAssertEqual(requests.count, 1)
-        XCTAssertEqual(requests.first?.value(for: "library_id"), "1")
+        XCTAssertEqual(items.count, 40)
+        XCTAssertEqual(items.prefix(2).map(\.id), ["movie-tmdb-1", "series-tvdb-7"])
+        XCTAssertEqual(items.prefix(2).map(\.libraryID), ["1", "2"])
     }
 
     func testSearchWithAllLibrariesDisabledDoesNotQueryCatalog() async throws {
@@ -228,6 +228,48 @@ extension SiloProviderTests {
         XCTAssertTrue(items.isEmpty)
         let requests = await http.requests
         XCTAssertEqual(requests.map(\.path), ["/api/v2/user/libraries"])
+    }
+
+    func testShortSearchKeepsExactEpisodeAndFindsPartialMovieAndSeriesTitles() async throws {
+        let raw = try credential(profileToken: "profile-proof").encoded()
+        let episode = #"{"content_id":"ep","type":"episode","title":"War","series_title":"Suits","season_number":2,"episode_number":16}"#
+        let film = #"{"content_id":"film","type":"movie","title":"War Dogs"}"#
+        let show = #"{"content_id":"show","type":"series","title":"Chief of War"}"#
+        let http = SiloSearchHTTP(catalogs: ["enabled": [episode, film], "hidden": []],
+                                  shortTitleCards: [.movie: [film], .series: [show]])
+        let provider = try SiloProvider(context: context(raw), credentials: SiloCredentialStub(raw), http: http)
+        let hits = try await provider.search(query: "war", limit: 40, excludingLibraries: ["hidden"])
+        XCTAssertEqual(Set(hits.map(\.id)), ["ep", "film", "show"])
+        XCTAssertEqual(hits.count, 3)
+        XCTAssertTrue(hits.allSatisfy { $0.libraryID == "enabled" })
+        let requests = await http.requests
+        let supplements = requests.filter { $0.path == "/api/v2/catalog/query" }
+        XCTAssertEqual(supplements.count, 2)
+        for request in supplements {
+            XCTAssertEqual(request.method, .post)
+            XCTAssertEqual(request.headers["X-Profile-Token"], "profile-proof")
+            let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(request.body)) as? [String: Any])
+            XCTAssertNil(body["q"])
+            XCTAssertEqual(body["library_id"] as? String, "enabled")
+            XCTAssertEqual(body["limit"] as? Int, 40)
+            let groups = try XCTUnwrap(body["groups"] as? [[String: Any]])
+            XCTAssertEqual(groups.first?["rules"] as? [[String: String]], [["field":"title", "op":"contains", "value":"war"]])
+        }
+    }
+
+    func testExactSeriesAlreadyReturnedByServerSurvivesFinalLibraryMerge() async throws {
+        let raw = try credential().encoded()
+        let http = SiloSearchHTTP(catalogs: [
+            "1": searchCards(count: 4),
+            "2": [
+                #"{"content_id":"series-tvdb-6","type":"series","title":"Movie Stars"}"#,
+                #"{"content_id":"series-tvdb-7","type":"series","title":"Movie"}"#
+            ]
+        ])
+        let provider = try SiloProvider(context: context(raw), credentials: SiloCredentialStub(raw), http: http)
+        let items = try await provider.search(query: "Movie", limit: 2)
+        XCTAssertEqual(items.first?.id, "series-tvdb-7")
+        XCTAssertEqual(items.count, 2)
     }
 
     func testSearchEmptyResultsAndNonpositiveLimits() async throws {
@@ -315,15 +357,24 @@ private actor SiloSearchHTTP: HTTPClient {
     let catalogs: [String: [String]]
     let pageCapacity: Int
     let catalogStatus: Int
+    let shortTitleCards: [MediaItemKind: [String]]
 
-    init(catalogs: [String: [String]], pageCapacity: Int = 200, catalogStatus: Int = 200) {
+    init(catalogs: [String: [String]], pageCapacity: Int = 200, catalogStatus: Int = 200,
+         shortTitleCards: [MediaItemKind: [String]] = [:]) {
         self.catalogs = catalogs
         self.pageCapacity = pageCapacity
         self.catalogStatus = catalogStatus
+        self.shortTitleCards = shortTitleCards
     }
 
     func send(_ endpoint: Endpoint, baseURL: URL) async throws -> (Data, HTTPURLResponse) {
         requests.append(endpoint)
+        if endpoint.path == "/api/v2/catalog/query" {
+            let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(endpoint.body)) as? [String: Any])
+            let kind = try XCTUnwrap((body["type"] as? String).flatMap(MediaItemKind.init(rawValue:)))
+            let cards = try XCTUnwrap(shortTitleCards[kind])
+            return try response(#"{"items":[\#(cards.joined(separator: ","))]}"#, baseURL: baseURL)
+        }
         if endpoint.path == "/api/v2/user/libraries" {
             let libraries = catalogs.keys.sorted().map {
                 #"{"id":"\#($0)","name":"Library \#($0)","type":"video"}"#

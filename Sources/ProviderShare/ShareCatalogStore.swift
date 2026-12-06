@@ -2803,10 +2803,21 @@ actor ShareCatalogStore {
         await withCatalogRead(unavailable: []) { readQueries.latest(limit: limit) }
     }
 
-    /// Free-text search across movie/episode/series titles.
+    func latestSnapshot(in libraries: Set<CatalogLibrary>) async throws -> [MediaItem] {
+        guard await waitUntilResumed() else { throw CancellationError() }
+        ensureOpen()
+        guard db != nil else { throw AppError.invalidResponse }
+        return readQueries.latest(limit: .max, libraries: libraries)
+    }
+
+    /// Free-text search across movie and series titles.
     func search(query q: String, limit: Int) async -> [MediaItem] {
+        await search(query: q, limit: limit, in: CatalogLibrary.allCases)
+    }
+
+    func search(query q: String, limit: Int, in libraries: [CatalogLibrary]) async -> [MediaItem] {
         await withCatalogRead(unavailable: []) {
-            readQueries.search(query: q, limit: limit)
+            readQueries.search(query: q, limit: limit, libraries: libraries)
         }
     }
 
@@ -2872,6 +2883,10 @@ actor ShareCatalogStore {
         await withCatalogRead(unavailable: []) {
             readQueries.episodeWatchIdentities(seriesKey: seriesKey)
         }
+    }
+
+    func seriesKeys(containingFiles ids: [String]) async -> Set<String> {
+        await withCatalogRead(unavailable: []) { readQueries.seriesKeys(containingFiles: ids) }
     }
 
     func libraryQueryFacets(in library: CatalogLibrary) async throws -> LibraryQueryFacets {

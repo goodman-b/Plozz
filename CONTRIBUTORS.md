@@ -82,6 +82,14 @@ that every change in that PR was adopted.
   This credits only that accepted part, not the broader Home, networking,
   Search or transition changes in the PR. The integration also contains
   separately requested Related/Cast sizing and native-gesture handling.
+- Non-UI networking and Jellyfin scheduling ideas from the same
+  [#457](https://github.com/brandomoore/Plozz/pull/457), originally in
+  [8e3a47fd3e](https://github.com/brandomoore/Plozz/commit/8e3a47fd3e81118f311e33e7225a23e44bee94a4):
+  shared foreground session pools, independently cancellable GET sharing,
+  lightweight collection probes and bounded recency scheduling. This adaptation
+  reuses the reviewed primary and alternative candidate repairs, preserves
+  exhaustive Next Up, keeps discovery cookie stores isolated, and does not adopt
+  the broader UI changes.
 
 The #457 source-to-integration reference above was added retrospectively:
 the published integration commit omitted it. Its history has not been rewritten.
@@ -104,12 +112,17 @@ the published integration commit omitted it. Its history has not been rewritten.
 
 ## moofone
 
-1 merged or adopted PR. [Profile](https://github.com/moofone)
+2 merged or adopted PRs. [Profile](https://github.com/moofone)
 
 - Saved guide-index answers for IPTV guide batches:
   [#456](https://github.com/brandomoore/Plozz/pull/456), integrated with
   revision-scoped lineup validation in
   [e4ba4d28af](https://github.com/brandomoore/Plozz/commit/e4ba4d28af12d58208881eb1c42e87ff7fc2b6c1).
+- Per-source Xtream live stream format selection from
+  [#506](https://github.com/brandomoore/Plozz/pull/506)
+  ([original contribution](https://github.com/brandomoore/Plozz/commit/2e17e3492231c637c0b96a0324ba0e2e9f87a68e)),
+  adapted for each viewer's Sources settings. This does not include the PR's
+  fast-start playback changes.
 
 ## teymourb
 

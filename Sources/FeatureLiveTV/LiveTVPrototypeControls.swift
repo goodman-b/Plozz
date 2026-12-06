@@ -189,8 +189,7 @@ struct PrototypeBrowseSourceMenu: View {
                 Image(systemName: "chevron.down").font(.caption.weight(.semibold))
             }
             #if os(tvOS)
-            .frame(maxWidth: .infinity, minHeight: PrototypeLayout.controlHeight, alignment: .leading)
-            .padding(.horizontal, PrototypeLayout.gap)
+            .frame(maxWidth: .infinity, alignment: .leading)
             #else
             .frame(maxWidth: sizeClass == .compact ? 160 : 220)
             .fixedSize(horizontal: false, vertical: true)
@@ -206,9 +205,9 @@ struct PrototypeBrowseSourceMenu: View {
     }
 
     private var sourceLabel: Text {
-        if let source = configuration.playlists.first(where: { $0.id == displayedSourceID }) {
+        if let source = configuration.playlists.first(where: { $0.id == displayedSourceID && $0.isEnabled }) {
             Text(verbatim: source.name)
-        } else if let source = configuration.servers.first(where: { $0.id == displayedSourceID }) {
+        } else if let source = configuration.servers.first(where: { $0.id == displayedSourceID && $0.isEnabled }) {
             Text(verbatim: source.name)
         } else {
             Text("All")
