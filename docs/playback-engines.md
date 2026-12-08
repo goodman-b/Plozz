@@ -781,15 +781,19 @@ precedence; the hint never applies to movies, episodes, or HLS child resources.
 
 When neither an extension nor a declaration identifies an HTTP live stream,
 `PlozzigenLiveSourceProbe` examines a bounded response prefix before choosing the
-route. HLS manifest bytes retain native playback, including fMP4; three framed
+route. HLS manifest bytes identify a playlist; three framed
 MPEG-TS sync bytes select ingest even with a generic MIME type. Undetermined
 non-playlist bytes use Aether's container probe, not its HLS bypass. This adds one
 sequential, cancelled-after-inspection GET for opaque addresses, with a 1,024-byte
-consumption cap and 15-second deadline. It never buffers an entire live stream.
+format-identification cap and 15-second deadline. A watched channel with local
+rewind on can also inspect up to 512 KiB per playlist, at most a master and one
+rendition. Clear rolling TS uses ingest unless the provider already offers
+the full 30-minute rewind horizon beyond holdback.
+It never buffers an entire live stream.
 The authenticated proxy serializes this request with subsequent root playback;
 redirected account headers remain origin-scoped. Stops and replacement loads
 cancel the inspection, and HTTP refusals remain typed rather than triggering
-decoder retries. Declared HLS/raw streams and on-demand playback are unchanged.
+decoder retries. Declared raw streams and on-demand playback skip this inspection.
 
 Authenticated IPTV relay refusals are retained by exact loopback URL for the
 current live attempt. This preserves HTTP 451 access restrictions, authentication
@@ -799,7 +803,13 @@ evidence until that attempt ends. Recoverable request failures are not latched
 as terminal engine errors. The relay does not automatically retry a provider
 refusal or substitute an unadvertised stream format.
 
-Raw live transport streams (`ts`, `m2ts`, `mts`) use Aether's supported `fastZap`
+Single-channel Live TV requests Aether's fast join when the buffer is Automatic
+and no local rewind window is requested. In that case raw MPEG-TS uses the
+direct sample-buffer host, which can hardware-decode eligible H.264; HLS keeps
+its native route. Multiview, a manual buffer, and local rewind keep their normal
+buffering and routing. A stream probe takes precedence over the URL extension.
+
+On the ingest route, raw live transport streams (`ts`, `m2ts`, `mts`) use Aether's `fastZap`
 join profile. Unlike HLS, these sources have no existing playlist window to
 fetch: the standard full-holdback gate can wait longer than AVPlayer's initial
 playlist timeout on a long-GOP channel. Fast start permits a shallower initial
@@ -817,8 +827,9 @@ at least a minute, the live timeline seeks through it — remote left/right in
 commit together; a target at the edge becomes Go Live. The timeline reaches back
 past the current programme's start to cover the window (at most four hours),
 split at the guide's earlier programme boundaries, with the seekable part filled.
-The ingest and software routes still load with `dvrWindowSeconds: nil`, so they
-keep pause and Go Live only. Playback Info's LIVE section shows the route, delay
+The watched channel can also seek through Aether's bounded local history on
+ingest and software routes. See [local rewind policy](../Sources/FeaturePlayback/README.md#live-rewind-scrubbing)
+for role transitions, route selection and storage limits. Playback Info's LIVE section shows the route, delay
 behind the newest segment, window length, playlist clock, start-up cost (AVPlayer's
 own `startupTime` beside tune-to-first-frame) and segment delivery from the
 access and error logs.
@@ -856,12 +867,19 @@ headers when updating the vendored sources, and update sources, public headers,
 binary checksums, and bundled notices together.
 
 Plozz pins the playback-corrected
-[AetherEngine fork](https://github.com/brandomoore/AetherEngine/tree/c38fab9dcefdd6ce02070835240f6819a7305db3)
-at commit `c38fab9dcefdd6ce02070835240f6819a7305db3`, integrating upstream
+[AetherEngine fork](https://github.com/brandomoore/AetherEngine/tree/af9cc63b7cb43361bd9a4d612347ce0c13de270c)
+at commit `af9cc63b7cb43361bd9a4d612347ce0c13de270c`, integrating upstream
 **7.78.0** (`be269bb8ce92bd983bb9210636accbbc88060b70`).
 Playback diagnostics show `AetherEngine v7.78.0`, read from the linked engine
 rather than a duplicated version constant. The exact fork commit remains in
 attributions because the upstream version does not identify Plozz's patches.
+This fork applies Volume Boost on decoded video audio, or on eligible local
+remuxes using OS 27's decoded streaming audio output. Earlier systems do not offer Boost
+on remuxed audio: applying it there previously required restarting playback.
+Software playback reprocesses queued audio from the playhead, including while
+paused, without seeking the video. If a discontinuity or retention limit leaves
+part of the queue unrecoverable, turning Boost off restores original audio from
+the first available sample rather than continuing to play amplified audio.
 Native audio readback and subtitle selection use bounded off-main media-selection
 reads, so an unresponsive media service does not block the UI actor. Plozz treats
 AVFoundation's media-services reset as one fresh same-engine recovery, not a
@@ -932,13 +950,16 @@ Large offsets do not imply full-range live PCM coverage; unavailable samples
 still require the deferred seek/reload. Advanced on-demand audio reads farther
 ahead without moving the video/subtitle clock or expanding the PCM replay cap.
 
-Automatic selects Animation for anime identities or animation genres/tags,
-otherwise Standard. Episodes can use their exact same-account series metadata;
-the ordinary player uses a two-second cooperative timeout for that lookup and logs a
-Standard fallback if unavailable. Classification uses metadata, not visual
+Automatic enhances only sources at most 1280 pixels wide and 720 pixels tall.
+Higher resolutions (including cropped 1080p movies) use normal display scaling.
+The cap applies to both the initial probe and subsequent decoded size changes.
+Within that limit Automatic uses the animation scaler for anime identities or animation
+genres/tags and the general-purpose scaler otherwise. Episodes can use their exact
+same-account series metadata, with a two-second cooperative timeout. If that lookup
+fails, the player logs the failure and keeps the general-purpose scaler. Classification uses metadata, not visual
 analysis, and cannot reliably distinguish drawn animation from CGI. Explicit
 Standard and Animation override classification. Raw IPTV without item metadata
-uses Standard in Automatic; library channels use the playing item's metadata.
+uses the general-purpose scaler in Automatic; library channels use the playing item's metadata.
 Bitrate is not used as a quality threshold for this selection.
 
 Standard scales eligible 1080p SDR (8- or 10-bit, including cropped movies)
@@ -1084,6 +1105,12 @@ channel PCM, including for E-AC-3/JOC sources; native E-AC-3/JOC stream-copy rem
 unaffected. Explicit track selections, language preferences, buffering and
 progressive segment delivery defaults are unchanged.
 
+Native E-AC-3/JOC stream-copy keeps spatial audio until the viewer chooses
+**Keep on** in the Volume Boost alert. On a compatible OS 27 local remux, the
+player reads 5.1 or 7.1 PCM from the same item. Native audio continues until
+the boosted surround renderer is ready. **Disable for spatial audio** keeps
+the original mix without changing boost on ordinary videos. The choice carries
+to other eligible tracks for the same profile on this device.
 Compatible native spatial audio remains system-owned. Plozz does not override
 the OS's Spatial Audio or head-tracking choices. Source format labels do not
 promise separate height-channel output. Diagnostic parsing retains recognized

@@ -193,14 +193,14 @@ final class PlaybackSettingsHostedTests: XCTestCase {
         let initial = try visibleText(in: window, attachment: "Video-upscaling-default-TV")
         XCTAssertTrue(initial.contains("Video upscaling"), initial)
         XCTAssertTrue(initial.contains("Automatic"), initial)
-        XCTAssertTrue(initial.contains("Uses Animation"), initial)
+        XCTAssertTrue(initial.contains("720p or below"), initial)
         XCTAssertEqual(profileFocusFrames(in: window).count, 1)
         XCTAssertNotNil(UIFocusSystem.focusSystem(for: window)?.focusedItem)
         playback.settings.videoUpscaling = .off
         try await Task.sleep(for: .milliseconds(250))
         let disabled = try visibleText(in: window, attachment: "Video-upscaling-off-TV")
         XCTAssertTrue(disabled.localizedCaseInsensitiveContains("Off"), disabled)
-        XCTAssertFalse(disabled.contains("Uses Animation"), disabled)
+        XCTAssertFalse(disabled.contains("720p or below"), disabled)
         XCTAssertNotNil(UIFocusSystem.focusSystem(for: window)?.focusedItem)
         XCTAssertEqual(store.load().videoUpscaling, .off)
     }
@@ -456,9 +456,8 @@ final class PlaybackSettingsHostedTests: XCTestCase {
         )
         XCTAssertEqual(page.audioRows.map(\.id), ["audio-defaults", "lossless-surround"])
         XCTAssertTrue(page.videoGroup.hasGroupedContent)
-        XCTAssertEqual(page.pictureRows.map(\.id), ["video-upscaling"]
-            + (AppReleaseChannel.current.isBeta ? ["dolby-vision-fel"] : []))
-        XCTAssertEqual(page.bufferRows.map(\.id), ["read-ahead", "live-buffer"])
+        XCTAssertEqual(page.pictureRows.map(\.id), ["video-upscaling", "dolby-vision-fel"])
+        XCTAssertEqual(page.bufferRows.map(\.id), ["read-ahead", "live-buffer", "local-live-rewind"])
         let outputRow = try XCTUnwrap(page.audioRows.first { $0.id == "lossless-surround" })
         let window = UIWindow(windowScene: scene)
         window.frame = CGRect(x: 0, y: 0, width: 1920, height: 1080)

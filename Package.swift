@@ -277,7 +277,7 @@ let package = Package(
         // Upstream's DolbyVisionFelCurves plus our object-audio height rendering.
         localASSEngine.map { .package(path: $0, traits: ["DolbyVisionFelCurves", "TrueHDObjectAudio", "DTSXObjectAudio"]) } ?? .package(
             url: "https://github.com/brandomoore/AetherEngine",
-            revision: "c38fab9dcefdd6ce02070835240f6819a7305db3",
+            revision: "af9cc63b7cb43361bd9a4d612347ce0c13de270c",
             // Fork traits: upstream's DolbyVisionFelCurves plus object-audio height rendering.
             traits: ["DolbyVisionFelCurves", "TrueHDObjectAudio", "DTSXObjectAudio"]
         ),
@@ -1045,6 +1045,10 @@ let package = Package(
         .testTarget(
             name: "CoreModelsTests",
             dependencies: ["CoreModels", "CoreUI", "TestSupportPerformance"]
+        ),
+        .testTarget(
+            name: "CoreSecureStoreTests",
+            dependencies: ["CoreSecureStore", "CoreModels"]
         ),
         .testTarget(
             name: "CrashReportingTests",

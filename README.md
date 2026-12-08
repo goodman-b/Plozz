@@ -199,7 +199,9 @@ for development/TestFlight builds, but aren't in the App Store version yet.
 [Build and contribute](.github/CONTRIBUTING.md) ·
 [Release notes](https://github.com/brandomoore/Plozz/releases)
 
-Keep passwords, tokens and private server URLs out of public issues.
+If you send diagnostics from **Settings → Help & Diagnostics → Send Diagnostics**,
+include the **Report code** in your GitHub or Discord bug report. Keep passwords,
+tokens and private server URLs out of public posts.
 If Plozz is useful to you, [donations are welcome](https://github.com/sponsors/brandomoore).
 It's free either way.
 
@@ -210,12 +212,16 @@ Thank you to the people helping improve Plozz.
 <table>
   <tr>
     <td align="center" width="100"><a href="https://github.com/tresby"><img src="docs/assets/contributors/tresby.png" width="64" height="64" alt="" /><br /><sub>tresby</sub></a></td>
+    <td align="center" width="100"><a href="https://github.com/moofone"><img src="docs/assets/contributors/moofone.png" width="64" height="64" alt="" /><br /><sub>moofone</sub></a></td>
     <td align="center" width="100"><a href="https://github.com/kristofferR"><img src="docs/assets/contributors/kristofferR.png" width="64" height="64" alt="" /><br /><sub>kristofferR</sub></a></td>
-    <td align="center" width="100"><a href="https://github.com/MargeyShah"><img src="docs/assets/contributors/MargeyShah.png" width="64" height="64" alt="" /><br /><sub>MargeyShah</sub></a></td>
   </tr>
   <tr>
+    <td align="center" width="100"><a href="https://github.com/MargeyShah"><img src="docs/assets/contributors/MargeyShah.png" width="64" height="64" alt="" /><br /><sub>MargeyShah</sub></a></td>
     <td align="center" width="100"><a href="https://github.com/mossline"><img src="docs/assets/contributors/mossline.png" width="64" height="64" alt="" /><br /><sub>mossline</sub></a></td>
-    <td align="center" width="100"><a href="https://github.com/moofone"><img src="docs/assets/contributors/moofone.png" width="64" height="64" alt="" /><br /><sub>moofone</sub></a></td>
+    <td align="center" width="100"><a href="https://github.com/gbballpack"><img src="docs/assets/contributors/gbballpack.png" width="64" height="64" alt="" /><br /><sub>gbballpack</sub></a></td>
+  </tr>
+  <tr>
+    <td align="center" width="100"><a href="https://github.com/lenisko"><img src="docs/assets/contributors/lenisko.png" width="64" height="64" alt="" /><br /><sub>lenisko</sub></a></td>
     <td align="center" width="100"><a href="https://github.com/teymourb"><img src="docs/assets/contributors/teymourb.png" width="64" height="64" alt="" /><br /><sub>teymourb</sub></a></td>
   </tr>
 </table>

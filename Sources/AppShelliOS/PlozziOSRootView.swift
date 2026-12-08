@@ -1081,6 +1081,7 @@ private struct PlozziOSScenePhaseEffects: View {
             .onChange(of: scenePhase, initial: true) { _, newPhase in
                 if newPhase == .active {
                     appModel.accountsProviders.retryUnconfirmedCredentials()
+                    appModel.accountsProviders.refreshProfilePhotos()
                     appModel.syncCloudOnForeground()
                 }
             }
@@ -1336,6 +1337,7 @@ struct PlozziOSTabShell: View {
     @State private var downloadNavigationID: UUID?
     @State private var hasChosenNavigationDestination = false
     @State private var scrollToTopRequest = 0
+    @State private var searchFocusRequest = 0
     let homeViewModelBox: LazyViewState<HomeViewModel>
     @Environment(\.plozziOSUpcomingFeedLoader) private var upcomingFeedLoader
     var sharedHomeViewModel: HomeViewModel {
@@ -1562,6 +1564,7 @@ struct PlozziOSTabShell: View {
                 if usesOpaqueBottomBar, destination == effectiveSelectedDestination,
                    destination != .settings, !isShowingMorePage {
                     scrollToTopRequest &+= 1
+                    if destination == .search { searchFocusRequest &+= 1 }
                 }
                 openDestination(destination)
             }
@@ -1746,6 +1749,7 @@ struct PlozziOSTabShell: View {
             .environment(\.plozziOSSearchIsFrontmost,
                          effectiveSelectedDestination == .search && !isShowingMorePage
                             && !showingSettings && !showingProfileSwitcher)
+            .environment(\.plozziOSSearchFocusRequest, searchFocusRequest)
             .plozziOSItemNavigation(appModel: appModel)
             .toolbarBackground(.hidden, for: .navigationBar)
             .background { AppBackground(palette: palette) }
@@ -1893,6 +1897,11 @@ struct PlozziOSTabShell: View {
                 hasOpaqueBottomBar: usesOpaqueBottomBar,
                 overflowNavigation: overflowNavigation,
                 scrollToTopRequest: scrollToTopRequest,
+                onNativeTabReselection: { index in
+                    if tabDestinations.firstIndex(of: .search) == index {
+                        searchFocusRequest &+= 1
+                    }
+                },
                 onPageReselection: UpcomingView.scrollToToday
             )
             .frame(width: 0, height: 0)
@@ -1908,7 +1917,7 @@ struct PlozziOSTabShell: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { sharedHomeViewModel.upcoming.refreshIfStale() }
         }
-        .environment(\.homeContentSnapshot, sharedHomeViewModel)
+        .homeEditorSnapshot(sharedHomeViewModel)
         .onChange(of: appModel.allowsHomeContentLoading, initial: true) { _, allowed in
             if !allowed { sharedHomeViewModel.cancelPendingLoad() }
         }
@@ -2170,7 +2179,7 @@ struct PlozziOSTabShell: View {
                 onSwitchTo: { pendingSwitchProfileID = $0 },
                 systemColorScheme: systemColorScheme
             )
-            .environment(\.homeContentSnapshot, sharedHomeViewModel)
+            .homeEditorSnapshot(sharedHomeViewModel)
             .environment(\.themeMusicPreviewResolver, {
                 try await ThemeMusicPreviewResolver.resolve(
                     content: homeViewModelBox.existingValue(forKey: homeContentIdentity)?.state.value,
@@ -2336,6 +2345,7 @@ struct PlozziOSSettingsTabAction: UIViewControllerRepresentable {
     var hasOpaqueBottomBar = false
     var overflowNavigation: PlozziOSOverflowNavigation?
     var scrollToTopRequest = 0
+    var onNativeTabReselection: ((Int) -> Void)?
     var onPageReselection: ((UIScrollView) -> Bool)?
 
     func makeUIViewController(context: Context) -> Controller { Controller() }
@@ -2354,6 +2364,7 @@ struct PlozziOSSettingsTabAction: UIViewControllerRepresentable {
         controller.musicDockUsesBottomBar = musicDockUsesBottomBar
         controller.hasOpaqueBottomBar = hasOpaqueBottomBar
         controller.overflowNavigation = overflowNavigation
+        controller.onNativeTabReselection = onNativeTabReselection
         controller.onPageReselection = onPageReselection
         controller.install()
         controller.receiveScrollToTopRequest(scrollToTopRequest)
@@ -2366,6 +2377,7 @@ struct PlozziOSSettingsTabAction: UIViewControllerRepresentable {
         controller.onSettingsVisibilityChange = nil
         controller.onBottomBarVisibilityChange = nil
         controller.overflowNavigation = nil
+        controller.onNativeTabReselection = nil
         controller.onPageReselection = nil
     }
 
@@ -2396,6 +2408,7 @@ struct PlozziOSSettingsTabAction: UIViewControllerRepresentable {
         var musicDockUsesBottomBar = true
         var hasOpaqueBottomBar = false
         var onPageReselection: ((UIScrollView) -> Bool)?
+        var onNativeTabReselection: ((Int) -> Void)?
         private final class MusicInset {
             weak var controller: UIViewController?
             var amount: CGFloat = 0
@@ -2820,7 +2833,12 @@ struct PlozziOSSettingsTabAction: UIViewControllerRepresentable {
             }
             let reselectsCurrentTab = tabBarController.selectedTab === tab
             let allowed = previousDelegate?.tabBarController?(tabBarController, shouldSelectTab: tab) ?? true
-            if allowed && reselectsCurrentTab { scrollSelectedPageToTop() }
+            if allowed && reselectsCurrentTab {
+                if let index = tabBarController.tabs.firstIndex(where: { $0 === tab }) {
+                    onNativeTabReselection?(index)
+                }
+                scrollSelectedPageToTop()
+            }
             return allowed
         }
 
@@ -2833,6 +2851,9 @@ struct PlozziOSSettingsTabAction: UIViewControllerRepresentable {
             let reselectsCurrentTab = tabBarController.selectedViewController === viewController
             let allowed = previousDelegate?.tabBarController?(tabBarController, shouldSelect: viewController) ?? true
             if allowed && reselectsCurrentTab && viewController !== tabBarController.moreNavigationController {
+                if let index = controllers.firstIndex(where: { $0 === viewController }) {
+                    onNativeTabReselection?(index)
+                }
                 scrollSelectedPageToTop()
             }
             return allowed

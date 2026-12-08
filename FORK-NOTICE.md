@@ -5,7 +5,7 @@
 The companion engine fork (`goodman-b/AetherEngine`, branch `atmos-activator-all-beds`) is
 **retired as of the 2026-11-16 upstream sync**: both of its substantive commits (the activator
 fix, cherry-picked as `66352e32`, and the manifest trait flip) are upstream in the current pin
-`c38fab9d` (the 7.78.0 integration line), so the engine is a plain upstream URL dependency
+`af9cc63b` (the 7.79.x integration line), so the engine is a plain upstream URL dependency
 again.
 
 ## What this branch changes
@@ -70,3 +70,5 @@ Apple silicon — and Xcode 27 has no Intel slice.
 `main` and reported as [Plozz#411](https://github.com/brandomoore/Plozz/issues/411). This branch
 carries its own alignment fix (NOTICE + in-app attribution point at the `Package.resolved` pin),
 which the CI guard requires to pass; upstream's is still upstream's to settle.
+
+- Personal non-DV HDR10+ display (Samsung S95B) Dolby Vision tweaks: ungate `DolbyVisionFelCurves` (`P7 FEL → P8.1 conversion`) from `isBeta` on unsigned Release builds and set `forceDolbyVisionOnNonDVDisplay` (tied to the toggle) plus `preferHDR10PlusOverForcedDolbyVision = true` on tvOS.

@@ -16,6 +16,12 @@ public protocol LiveTVIndexedSourceLoading: LiveTVSourceLoading {
     ) async throws -> LiveTVGuideImport
 }
 
+@MainActor
+@Observable
+private final class LiveTVServerReferenceRevisionState {
+    var revision = 0
+}
+
 public enum LiveTVImportPhase: Equatable, Sendable {
     case idle, loading, loaded, failed
 }
@@ -84,7 +90,14 @@ public final class LiveTVPrototypeImportModel {
     public private(set) var selectedSourceByChannel: [String: String] = [:]
     public private(set) var playlistSourceIDByChannel: [String: String] = [:]
     public private(set) var configuredSourceIDByChannel: [String: String] = [:]
-    public private(set) var serverChannelReferences: [String: LiveTVServerChannelReference] = [:]
+    @ObservationIgnored private let serverReferenceRevisionState = LiveTVServerReferenceRevisionState()
+
+    public private(set) var serverChannelReferences: [String: LiveTVServerChannelReference] = [:] {
+        didSet { serverReferenceRevisionState.revision &+= 1 }
+    }
+    /// Monotonic token incremented whenever `serverChannelReferences` is replaced so SwiftUI
+    /// observers avoid O(N) dictionary equality diffs on every body pass.
+    public var serverChannelReferencesRevision: Int { serverReferenceRevisionState.revision }
     public private(set) var playlistPhase: LiveTVImportPhase = .idle
     public private(set) var guidePhase: LiveTVImportPhase = .idle
     public private(set) var playlistFailure: LiveTVSourceImportError?
@@ -1259,6 +1272,24 @@ public final class LiveTVPrototypeImportModel {
         for program in indexed ?? [] { results.insert(program) }
         try checkRequest()
         return results.sorted
+    }
+
+    /// Resolve from the currently published, authorized source, never from a template in a guide row.
+    public func playlistReplayInput(
+        channel: LiveTVPrototypeChannel, program: LiveTVPrototypeProgram, at now: Date
+    ) throws -> LiveChannelInput {
+        guard catalogIsAuthorized(), let current = publishedModel?.channel(id: channel.id),
+              let interval = current.replayInterval(for: program, at: now),
+              current.streamURL == channel.streamURL, current.httpHeaders == channel.httpHeaders,
+              let sourceID = playlistSourceIDByChannel[current.id],
+              current.configuredSourceID == channel.configuredSourceID,
+              current.configuredSourceID == sourceID || (current.configuredSourceID == nil && legacySourceID == sourceID),
+              configuration.playlists.contains(where: { $0.id == sourceID && $0.isEnabled }),
+              let liveURL = current.streamURL, let template = cachedPlaylists[sourceID]?.replayTemplates[current.id],
+              template.availability == current.replayAvailability,
+              let url = template.url(liveURL: liveURL, start: program.start, end: program.end, at: now)
+        else { throw LiveTVPlaybackPreparationError.archiveUnavailable }
+        return .archive(url: url, httpHeaders: current.httpHeaders, requestedDuration: interval.duration)
     }
 
     public func isProgramSearchResultAvailable(

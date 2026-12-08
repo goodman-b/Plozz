@@ -168,7 +168,9 @@ struct SearchTab: View {
                 seerSearch: searchesSeerr ? { @Sendable query in try await access.search(query) } : nil,
                 seerRequestAvailability: searchesSeerr ? { @Sendable item in await access.searchAvailability(item) } : nil
             ), spoilerSettings: spoilerSettings, isActive: isActiveTab && path.isEmpty, hasBrowse: allowed,
-               submittedTerm: $dictatedTerm) { browsing in
+               submittedTerm: $dictatedTerm, onSelectPerson: { hit in
+                   path.append(PersonRoute(person: hit.person, sourceAccountID: hit.accountID, searchSources: hit.sources))
+               }) { browsing in
                 DiscoverBrowseView(model: DiscoverRuntime.makeModel(
                     namespace: libraryPreferencesNamespace, accounts: accounts, identitySources: identitySources,
                     visibility: visibility, seer: seer, language: locale.identifier,
@@ -201,8 +203,6 @@ struct SearchTab: View {
             searchRoot(access)
             .modifier(NavigationRailSearchRootInset())
             .youTubeTrailerOpeningFailures(trailerOpening)
-            .externalMediaOpeningFailures(externalOpening)
-            .onChange(of: accounts.map(\.account.id)) { _, _ in externalOpening.cancel() }
             .navigationDestination(for: MediaItem.self) { item in
                 let provider = try? resolveProvider(item.sourceAccountID, in: accounts)
                 if let provider, let route = CollectionBrowseRoute(
@@ -253,6 +253,7 @@ struct SearchTab: View {
                         requestActingName: requestActingName,
                         confirmAdminRequest: confirmAdminRequest
                     )
+                    .externalMediaOpeningFailures(externalOpening)
                 } else {
                     MediaSourceUnavailableView()
                 }
@@ -272,22 +273,23 @@ struct SearchTab: View {
                 path.append(route)
             }
             .navigationDestination(for: PersonRoute.self) { route in
+                let scope = LibraryMatchScope(accountIDs: Set(accounts.map(\.account.id)), disabledKeys: homeVisibility.visibility.disabledKeys)
+                let allowsExternalCredits = profilesModel?.activeProfile.isKids == false
                 PersonDetailView(
                     person: route.person,
                     viewModel: PersonDetailViewModel(
                         person: route.person,
                         // Never the primary-account fallback — see HomeTab.
-                        provider: route.sourceAccountID.flatMap {
-                            resolveOptionalProvider($0, in: accounts)
-                        },
+                        owningSource: accounts.first { $0.account.id == route.sourceAccountID }.map { .init($0, scope: scope) },
                         // Every other signed-in server — see HomeTab.
-                        otherProviders: accounts
+                        otherSources: accounts
                             .filter { $0.account.id != route.sourceAccountID }
-                            .map(\.provider),
+                            .map { .init($0, scope: scope) },
+                        searchSources: route.searchSources,
                         // Only reached when no server stored a biography.
                         // Wikipedia needs no key or account, so this rung
                         // works for every user out of the box.
-                        biographyProviders: [WikipediaPersonBiographyProvider()],
+                        biographyProviders: allowsExternalCredits ? [WikipediaPersonBiographyProvider()] : [],
                         // The same ladder the in-player Cast card uses, and
                         // for the same reason: without it this page can only
                         // answer with what the viewer already owns, which is
@@ -297,22 +299,28 @@ struct SearchTab: View {
                         // knows how prominent a person was in a title rather
                         // than only how famous the title is. Wikidata and
                         // TVmaze are keyless and carry the rest.
-                        creditsProviders: PlayerCastCredits.providers,
+                        creditsProviders: allowsExternalCredits ? PlayerCastCredits.providers : [],
                         // Artwork only, applied after ranking. Never a
                         // ranking input: letting the source with the best
                         // artwork reach further down the row was measured
                         // making the order worse.
-                        artworkResolver: PlayerCastCredits.artworkResolver,
+                        artworkResolver: allowsExternalCredits ? PlayerCastCredits.artworkResolver : nil,
                         // So a credit the viewer owns isn't marked absent:
                         // a server's person query only returns titles whose
                         // own People list names the person, and a series
                         // records its main cast rather than a guest voice
                         // part — so owned shows arrive from TMDb flagged
                         // `.unknown` with nothing else able to tell.
-                        librarySources: identitySources
+                        librarySources: scope.scopedIndex(identitySources)
                     ),
                     onSelectItem: { navigateToItem($0) }
                 )
+                    .onChange(of: discoveryScope) { _, _ in
+                        if route.searchSources != nil { path = NavigationPath() }
+                    }
+                    .onChange(of: homeVisibility.visibility.disabledKeys) { _, _ in
+                        if route.searchSources != nil { path = NavigationPath() }
+                    }
             }
             .navigationDestination(for: EpisodeContextRoute.self) { route in
                 if let model = try? detailEnvironment.makeSeriesContextViewModel(
@@ -338,6 +346,7 @@ struct SearchTab: View {
                         requestActingName: requestActingName,
                         confirmAdminRequest: confirmAdminRequest
                     )
+                    .externalMediaOpeningFailures(externalOpening)
                 } else {
                     MediaSourceUnavailableView()
                 }
@@ -367,6 +376,7 @@ struct SearchTab: View {
                         requestActingName: requestActingName,
                         confirmAdminRequest: confirmAdminRequest
                     )
+                    .externalMediaOpeningFailures(externalOpening)
                 } else {
                     MediaSourceUnavailableView()
                 }
@@ -377,7 +387,12 @@ struct SearchTab: View {
             .environment(\.detailPlaybackPreparationAllowed, playbackPreparationAllowed && isActiveTab)
         }
         .cinematicDetailNavigation(path: $path)
-        .onChange(of: isActiveTab, initial: true) { _, active in tabIsPresented = active }
+        .onChange(of: path) { _, _ in externalOpening.cancel() }
+        .onChange(of: accounts.map(\.account.id)) { _, _ in externalOpening.cancel() }
+        .onChange(of: isActiveTab, initial: true) { _, active in
+            tabIsPresented = active
+            if !active { externalOpening.cancel() }
+        }
         .onChange(of: isActiveTab && dictatedTerm != nil, initial: true) { _, hasSubmission in
             if hasSubmission && !path.isEmpty { path = NavigationPath() }
         }
@@ -512,9 +527,9 @@ private struct SearchDiscoveryAccess {
     let isCurrent: @MainActor @Sendable () -> Bool
     let rootIsVisible: @MainActor @Sendable () -> Bool
 
-    func search(_ query: String) async throws -> [MediaItem] {
+    func search(_ query: String) async throws -> MediaSearchPage {
         guard !Task.isCancelled, isCurrent(), rootIsVisible() else { throw CancellationError() }
-        let items = try await seer.search(query)
+        let items = try await seer.searchWithPeople(query)
         guard !Task.isCancelled, isCurrent(), rootIsVisible() else { throw CancellationError() }
         return items
     }

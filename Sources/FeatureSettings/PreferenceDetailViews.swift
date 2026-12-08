@@ -82,7 +82,10 @@ struct AppearanceDetailView: View {
                     .destination(.customizeLibraries),
                 SettingsSplitRow(id: "title-details", title: "Movie & show details") { EmptyView() }
                     .destination(.detailPage)
-            ] + availableRows.filter { $0.id == "music-player" }.map { $0.page() }
+            ] + (navigation.allowsDiscover ? [
+                SettingsSplitRow(id: "search-screen", title: "Search") { EmptyView() }
+                    .destination(.searchScreen)
+            ] : []) + availableRows.filter { $0.id == "music-player" }.map { $0.page() }
         }
         #if os(tvOS)
         if inWorkspace {
@@ -258,12 +261,6 @@ struct AppearanceDetailView: View {
                     )
                 }
                 .settingsSearchAnchor("navigation-order")
-                if navigation.allowsDiscover {
-                    SettingsDetailGroup(title: "Search") {
-                        Toggle("Show Discover in Search", isOn: $navigation.showsDiscoverInSearch)
-                            .settingsSearchAnchor("discover-in-search")
-                    }
-                }
             }
         }
     }
@@ -273,6 +270,37 @@ struct AppearanceDetailView: View {
             cards: cardStyle, watchIndicator: watchStatusIndicator,
             density: density, visibility: librariesScope.homeVisibility
         )
+    }
+}
+
+public struct SearchScreenSettingsView: View {
+    @Environment(NavigationStyleSettingsModel.self) private var navigation
+
+    public init() {}
+
+    public var body: some View {
+        if navigation.allowsDiscover {
+            #if os(iOS)
+            List {
+                SettingsSectionGroup { discoverToggle }
+                    .settingsSearchGroup(["discover-in-search"])
+            }
+            .settingsPageSurface()
+            .navigationTitle("Search")
+            #else
+            SettingsSplitLayout(title: "Search", rows: [
+                SettingsSplitRow(id: "discover-in-search", title: "Show Discover in Search") {
+                    discoverToggle
+                }.labeledControl()
+            ])
+            #endif
+        }
+    }
+
+    private var discoverToggle: some View {
+        @Bindable var navigation = navigation
+        return Toggle("Show Discover in Search", isOn: $navigation.showsDiscoverInSearch)
+            .settingsSearchAnchor("discover-in-search")
     }
 }
 
@@ -762,11 +790,11 @@ struct PlaybackDetailView: View {
         [SettingsSplitRow(id: "video-upscaling", title: "Video upscaling") {
             VideoUpscalingControl(selection: $playback.settings.videoUpscaling)
                 .settingsSearchAnchor("video-upscaling")
-        }.labeledControl()] + (AppReleaseChannel.current.isBeta ? [
-            SettingsSplitRow(id: "dolby-vision-fel", title: "P7 FEL → P8.1 conversion") {
-                DolbyVisionFELConversionControl(isOn: $playback.settings.dolbyVisionFELConversion)
-            }.labeledControl()
-        ] : [])
+        }.labeledControl(),
+        // Personal build: expose the P7 FEL / non-DV Dolby Vision toggle on unsigned Release IPAs.
+        SettingsSplitRow(id: "dolby-vision-fel", title: "P7 FEL → P8.1 conversion") {
+            DolbyVisionFELConversionControl(isOn: $playback.settings.dolbyVisionFELConversion)
+        }.labeledControl()]
     }
 
     private var advancedRows: [SettingsSplitRow] {
@@ -784,6 +812,10 @@ struct PlaybackDetailView: View {
             SettingsSplitRow(id: "live-buffer", title: "Live TV buffer") {
                 LivePlaybackBufferControl()
                     .settingsSearchAnchor("live-buffer")
+            }.labeledControl(),
+            SettingsSplitRow(id: "local-live-rewind", title: "Local live rewind") {
+                LocalLiveRewindControl(isOn: $playback.settings.localLiveRewind)
+                    .settingsSearchAnchor("local-live-rewind")
             }.labeledControl()
         ]
     }
