@@ -1083,6 +1083,17 @@ public final class LiveTVPrototypeModel {
         }
     }
 
+    public func nextProgram(for channelID: String, hours: Int = 6) -> LiveTVPrototypeProgram? {
+        let current = currentProgram(for: channelID)
+        let boundary = current?.end ?? now
+        let candidates = programs(for: channelID, from: now, hours: hours)
+            .filter { $0.id != current?.id && $0.end > boundary }
+        if let following = candidates.filter({ $0.start >= boundary }).min(by: { $0.start < $1.start }) {
+            return following
+        }
+        return candidates.filter { $0.start > (current?.start ?? now) }.min { $0.start < $1.start }
+    }
+
     /// What aired on the channel before the current programme, newest last,
     /// reaching back `hours`: the player splits its rewind window at these.
     public func earlierPrograms(for channelID: String, hours: Int = 4) -> [LiveTVPrototypeProgram] {
@@ -1874,15 +1885,17 @@ public struct LiveTVCatalogActivation: Sendable {
     public let hasBeenActive: Bool
     public let preloadsCatalog: Bool
     public let isAuthorized: Bool
+    private let storageAvailable: Bool
 
-    public init(isActive: Bool, hasBeenActive: Bool, preloadsCatalog: Bool, isAuthorized: Bool) {
+    public init(isActive: Bool, hasBeenActive: Bool, preloadsCatalog: Bool, isAuthorized: Bool, storageAvailable: Bool = true) {
         self.isActive = isActive
         self.hasBeenActive = hasBeenActive
         self.preloadsCatalog = preloadsCatalog
         self.isAuthorized = isAuthorized
+        self.storageAvailable = storageAvailable
     }
 
-    public var loadsCatalog: Bool { isActive || (preloadsCatalog && !hasBeenActive) }
+    public var loadsCatalog: Bool { storageAvailable && (isActive || (preloadsCatalog && !hasBeenActive)) }
 
     public func taskID(reloadRequest: Int) -> Int {
         loadsCatalog && isAuthorized ? reloadRequest : -1

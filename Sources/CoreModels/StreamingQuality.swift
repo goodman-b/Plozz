@@ -329,8 +329,13 @@ public struct StreamingPlaybackOptions: Hashable, Sendable {
     public var quality: StreamingQuality
     public var codec: StreamingCodecPreference
     public var forceTranscoding: Bool
+    /// An external system player, rather than the app's local decoder, will render the video.
+    public var usesSystemVideoPresentation = false
+    /// Ask servers that persist progress at session creation to leave it to the client.
+    public var isCinemaPreview = false
     public var preferredAudioLanguages: [String] = []
     public var rememberedMovieAudio: RememberedMovieAudio?
+    public var rememberedSeriesAudio: RememberedSeriesAudio?
     public var audioTrack: MediaTrack?
     public var subtitleTrack: MediaTrack?
     public var subtitlesOff = false
@@ -367,6 +372,7 @@ public struct StreamingPlaybackOptions: Hashable, Sendable {
         if let remembered = rememberedMovieAudio?.match(in: tracks, copyID: sourceID) {
             return remembered
         }
+        if let match = rememberedSeriesAudio?.match(in: tracks) { return match }
         for language in preferredAudioLanguages {
             if let match = AudioLanguagePolicy.matchingTrack(language, in: tracks) {
                 return match
@@ -454,6 +460,8 @@ public enum StreamingQualityError: Error, Equatable, Sendable {
     case invalidQuality(StreamingQualityValidationError)
     case unavailable, unsupported
     case authenticationRequired, permissionDenied, noCompatibleStream, sourceUnavailable, malformedResponse, negotiationFailed
+    /// The selected source cannot convert. Only an explicitly direct-playable version offers recovery.
+    case conversionUnavailable(originalSourceID: String?)
     /// A successful inventory lookup explicitly reported no playable sources.
     case noStreams
     case serverHTTP(Int)
@@ -487,6 +495,8 @@ public enum StreamingQualityError: Error, Equatable, Sendable {
             "The server did not allow playback or conversion of this title."
         case .noCompatibleStream:
             "The server reported that no compatible stream is available."
+        case .conversionUnavailable:
+            "The server can’t convert this version."
         case .sourceUnavailable:
             "The server could not find the requested title or version."
         case .noStreams:
@@ -515,6 +525,7 @@ public enum StreamingQualityError: Error, Equatable, Sendable {
         case .authenticationRequired: "PlaybackAuthorizationFailed"
         case .permissionDenied: "NotAllowed"
         case .noCompatibleStream: "NoCompatibleStream"
+        case .conversionUnavailable: RefusalReason.transcodingDisabled.rawValue
         case .sourceUnavailable: "MediaSourceUnavailable"
         case .noStreams: "NoStreamsFound"
         case .malformedResponse: "InvalidPlaybackResponse"

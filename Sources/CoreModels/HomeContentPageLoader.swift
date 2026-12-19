@@ -27,12 +27,14 @@ public struct HomeRowLayoutSample: Sendable {
 @MainActor
 public protocol HomeContentSnapshotProviding: Sendable {
     var recommendationScope: HomeRecommendationScope? { get }
+    var mdbListHome: MDBListHomeContext? { get }
     func contentSnapshot(for kind: HomeGlobalRow, visibility: HomeLibraryVisibility) throws -> [MediaItem]
     func layoutSample(for id: HomeRowID, visibility: HomeLibraryVisibility) -> HomeRowLayoutSample?
 }
 
 public extension HomeContentSnapshotProviding {
     var recommendationScope: HomeRecommendationScope? { nil }
+    var mdbListHome: MDBListHomeContext? { recommendationScope?.mdbListHome }
     func layoutSample(for id: HomeRowID, visibility: HomeLibraryVisibility) -> HomeRowLayoutSample? { nil }
 }
 
@@ -43,9 +45,12 @@ public enum HomeContentPageLoader {
     /// traversal. A later Home refresh creates a new session.
     public actor Session {
         private let accounts: [ResolvedAccount]
+        private let trackerFeeds: [String: TrackerHistoryFeed]
+        private var historyRevisions: [UInt64?]?
         private let visibility: HomeLibraryVisibility
         private let homeSnapshot: HomeSnapshot
         private let recommendationScope: HomeRecommendationScope?
+        private let mdbListHome: MDBListHomeContext?
         private let refreshRecommendations: Bool
         private let expandsRecentlyAdded: Bool
         private let identitySources: @Sendable (MediaItem) -> [MediaSourceRef]
@@ -74,12 +79,17 @@ public enum HomeContentPageLoader {
             refreshRecommendations: Bool = false,
             expandsRecentlyAdded: Bool = false,
             identitySources: @escaping @Sendable (MediaItem) -> [MediaSourceRef] = { _ in [] },
+            mdbListHome: MDBListHomeContext? = nil,
             homeSnapshot: @escaping HomeSnapshot
         ) {
             self.accounts = accounts
+            self.trackerFeeds = Dictionary(uniqueKeysWithValues: accounts.map {
+                ($0.account.id, TrackerHistoryFeed(provider: $0.provider, accountID: $0.account.id))
+            })
             self.visibility = visibility
             self.homeSnapshot = homeSnapshot
             self.recommendationScope = recommendationScope
+            self.mdbListHome = mdbListHome ?? recommendationScope?.mdbListHome
             self.refreshRecommendations = refreshRecommendations
             self.cachesPages = cachesPages
             self.expandsRecentlyAdded = expandsRecentlyAdded
@@ -88,11 +98,17 @@ public enum HomeContentPageLoader {
 
         public func load(_ source: HomeContentSource, start: Int, limit: Int) async throws -> HomeRowPage {
             guard recommendationScope?.isActive != false else { throw CancellationError() }
+            let accounts = accounts
+            let revisions = await MainActor.run { accounts.map { $0.provider.trackerWatchHistory?.revision } }
+            guard historyRevisions == nil || historyRevisions == revisions else { throw CancellationError() }
+            historyRevisions = revisions
             let page = try await HomeRecommendationScope.$current.withValue(recommendationScope) {
                 try await loadScoped(source, start: start, limit: limit)
             }
             try Task.checkCancellation()
-            guard recommendationScope?.isActive != false else { throw CancellationError() }
+            guard recommendationScope?.isActive != false,
+                  await MainActor.run(body: { accounts.map { $0.provider.trackerWatchHistory?.revision } }) == revisions
+            else { throw CancellationError() }
             return page
         }
 
@@ -121,6 +137,7 @@ public enum HomeContentPageLoader {
             }
             if case let .recommendation(id, kind) = source.feed,
                id != LibraryHomeRowKind.recentlyAdded.rawValue, id != LibraryHomeRowKind.nextUp.rawValue,
+               !(source.isHistoryFeed && accounts.first(where: source.matches)?.provider.trackerWatchHistory?.enabled == true),
                recommendations[source.id] == nil {
                 guard let account = accounts.first(where: source.matches), let library = source.libraryID else {
                     throw AppError.notFound
@@ -141,18 +158,21 @@ public enum HomeContentPageLoader {
             }
             let page = try await HomeContentPageLoader.load(
                 source, start: start, limit: limit, accounts: accounts, visibility: visibility,
-                recommendation: recommendations[source.id], homeSnapshot: { try await self.snapshot($0) }
+                recommendation: recommendations[source.id], trackerFeeds: trackerFeeds, mdbListHome: mdbListHome,
+                homeSnapshot: { try await self.snapshot($0) }
             )
             try Task.checkCancellation()
-            if cachesPages { pages[key] = page }
+            // List membership is cached by the service. Ownership and the
+            // per-row availability filter must not leak between rows.
+            if cachesPages && !source.isMDBList { pages[key] = page }
             return page
         }
 
         private func inventoryLoader(for source: HomeContentSource, provider: any MediaProvider)
             -> (@Sendable () async throws -> HomeRowInventory)? {
-            if expandsRecentlyAdded, let library = source.recentLibrary,
-               let native = provider as? any HomeLibraryRecentInventoryProviding {
-                return { try await native.libraryRecentInventory(in: library.id, kind: library.kind) }
+            if provider.trackerWatchHistory?.enabled == true, source.isHistoryFeed { return nil }
+            if expandsRecentlyAdded, let load = source.recentInventoryLoader(for: provider) {
+                return load
             }
             return (provider as? any HomeRowInventoryProviding)?.homeRowInventoryLoader(for: source)
         }
@@ -249,14 +269,40 @@ public enum HomeContentPageLoader {
     public static func load(
         _ source: HomeContentSource, start: Int, limit: Int,
         accounts: [ResolvedAccount], visibility: HomeLibraryVisibility,
-        recommendation: LibrarySection? = nil, homeSnapshot: HomeSnapshot
+        recommendation: LibrarySection? = nil, trackerFeeds: [String: TrackerHistoryFeed] = [:],
+        mdbListHome: MDBListHomeContext? = nil,
+        homeSnapshot: HomeSnapshot
     ) async throws -> HomeRowPage {
         try Task.checkCancellation()
         guard start >= 0, limit > 0, limit <= source.inventoryPageLimit, start < Int.max - limit else {
             throw AppError.invalidResponse
         }
         guard source.isAvailable(accounts: accounts, visibility: visibility) else { throw AppError.notFound }
+        if let list = source.mdbList {
+            guard let context = mdbListHome ?? HomeRecommendationScope.current?.mdbListHome else {
+                throw AppError.unauthorized
+            }
+            return try await context.page(
+                list, start: start, limit: limit, includesUnavailableTitles: source.includesUnavailableTitles,
+                accounts: accounts, visibility: visibility
+            )
+        }
         if let home = source.home {
+            if home == .continueWatching, accounts.contains(where: { $0.provider.trackerWatchHistory?.enabled == true }) {
+                var candidates: [MediaItem] = []
+                for account in accounts {
+                    guard account.provider.trackerWatchHistory?.enabled == true else { continue }
+                    let feed = trackerFeeds[account.account.id] ?? TrackerHistoryFeed(provider: account.provider, accountID: account.account.id)
+                    let items = try await feed.items(visibility.trackerContinueWatchingShelf(for: account),
+                                                     excluding: visibility.excludedLibraryIDs(for: account.account.id))
+                    candidates += items.map { $0.taggingSource(account.account.id) }
+                }
+                let info = accounts.sourceServerInfo()
+                let merged = MediaItemMerger.merge(candidates, serverInfo: { info[$0] }).sorted {
+                    ($0.lastPlayedAt ?? .distantPast) > ($1.lastPlayedAt ?? .distantPast)
+                }
+                return .prefix(merged, startIndex: start, limit: limit)
+            }
             return .prefix(try await homeSnapshot(home), startIndex: start, limit: limit)
         }
         guard let account = accounts.first(where: source.matches) else { throw AppError.notFound }
@@ -279,8 +325,15 @@ public enum HomeContentPageLoader {
             guard let library = source.libraryID else { throw AppError.invalidResponse }
             if id == LibraryHomeRowKind.recentlyAdded.rawValue {
                 page = try await provider.libraryRecentlyAddedPage(in: library, kind: kind, startIndex: start, limit: limit)
+            } else if id == "continueWatching", provider.trackerWatchHistory?.enabled == true {
+                let feed = trackerFeeds[account.account.id] ?? TrackerHistoryFeed(provider: provider, accountID: account.account.id)
+                page = try await .prefix(feed.items(.resume, inLibraries: [library]), startIndex: start, limit: limit)
             } else if id == LibraryHomeRowKind.nextUp.rawValue {
-                page = try await provider.homeRowPage(.nextUp(libraryID: library), startIndex: start, limit: limit)
+                page = try await provider.viewerHomeRowPage(
+                    .nextUp(libraryID: library), accountID: account.account.id, startIndex: start, limit: limit,
+                    trackerExclusions: visibility.excludedLibraryIDs(for: account.account.id),
+                    traversal: trackerFeeds[account.account.id] ?? TrackerHistoryFeed(provider: provider, accountID: account.account.id)
+                )
             } else {
                 if let recommendation,
                    recommendation.browseID == nil || recommendation.items.count > start + limit {
@@ -299,15 +352,13 @@ public enum HomeContentPageLoader {
                 }
             }
         case let .server(section):
-            let excluded = Set(visibility.disabledKeys.compactMap { key -> String? in
-                let prefix = account.account.id + ":"
-                return key.hasPrefix(prefix) ? String(key.dropFirst(prefix.count)) : nil
-            })
-            page = try await provider.homeRowPage(
+            let excluded = visibility.excludedLibraryIDs(for: account.account.id)
+            page = try await provider.viewerHomeRowPage(
                 .server(section, excludedLibraryIDs: section.isAccountWideHistory ? [] : excluded, anchorIDs: []),
-                startIndex: start, limit: limit
+                accountID: account.account.id, startIndex: start, limit: limit, trackerExclusions: excluded,
+                traversal: trackerFeeds[account.account.id] ?? TrackerHistoryFeed(provider: provider, accountID: account.account.id)
             )
-        case .home:
+        case .home, .mdbList:
             throw AppError.invalidResponse
         }
         return try await admit(page, source: source, start: start, account: account, visibility: visibility)

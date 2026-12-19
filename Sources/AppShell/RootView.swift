@@ -17,7 +17,9 @@ import FeatureHome
 import FeaturePlayback
 import FeatureSettings
 import FeatureSyncCloud
+import MDBListService
 import MetadataKit
+import RatingsService
 
 extension AppState: SiriVideoCatalogSource {
     public var siriVideoSession: SiriVideoCatalog.Session? {
@@ -45,12 +47,43 @@ private struct DismissSettingsForExternalNavigation: ViewModifier {
 }
 
 @MainActor
-private extension AppState {
+extension AppState {
+    /// The Home view model's scope: shared by `RootView` and Home's startup preload.
     var currentHomeScopeKey: String {
         HomeRuntimeScope.homeScopeKey(
             profileID: profilesModel.activeProfileID, accounts: accountsProviders.homeAccounts.map(\.account),
             plexIdentityGeneration: plexHomeUsers.plexIdentityGeneration,
             signInGeneration: accountsProviders.activeSignInGeneration
+        )
+    }
+
+    func allowsHomeAccess(to key: String) -> Bool {
+        isActiveProfileAuthorized && currentHomeModelKey == key
+    }
+
+    var activeMDBListService: MDBListService? {
+        mdbListService.availableForPresentation(
+            isAuthorized: isActiveProfileAuthorized && trackersAreScopedToActiveProfile,
+            profile: profilesModel.activeProfile, activeNamespace: profilesModel.activeNamespace
+        )
+    }
+
+    // Keep media-link and Top Shelf authorization independent of list connections.
+    var currentHomeModelKey: String {
+        let scope = currentHomeScopeKey
+        return activeMDBListService?.homeModelKey(scope: scope) ?? scope
+    }
+
+    func makeMDBListHome() -> MDBListHomeContext? {
+        guard let service = activeMDBListService, let client = service.client else { return nil }
+        let modelKey = currentHomeModelKey
+        return MDBListHomeRuntime.make(
+            reader: client, identitySources: identityIndex.identitySourcesProvider,
+            isCurrent: { [weak self] in self?.currentHomeModelKey == modelKey },
+            allowsDiscovery: { [weak self] in
+                guard let self, currentHomeModelKey == modelKey else { return false }
+                return profilesModel.activeProfile.allowsMDBListDiscovery(on: accountsProviders.homeAccounts.map(\.account))
+            }
         )
     }
 }
@@ -61,15 +94,19 @@ private struct RuntimeHomeContentSnapshot: HomeContentSnapshotProviding {
     let models: LazyViewState<HomeViewModel>
 
     var recommendationScope: HomeRecommendationScope? {
-        models.existingValue(forKey: appState.currentHomeScopeKey)?.recommendationScope
+        models.existingValue(forKey: appState.currentHomeModelKey)?.recommendationScope
+    }
+
+    var mdbListHome: MDBListHomeContext? {
+        models.existingValue(forKey: appState.currentHomeModelKey)?.mdbListHome ?? appState.makeMDBListHome()
     }
 
     func layoutSample(for id: HomeRowID, visibility: HomeLibraryVisibility) -> HomeRowLayoutSample? {
-        models.existingValue(forKey: appState.currentHomeScopeKey)?.layoutSample(for: id, visibility: visibility)
+        models.existingValue(forKey: appState.currentHomeModelKey)?.layoutSample(for: id, visibility: visibility)
     }
 
     func contentSnapshot(for kind: HomeGlobalRow, visibility: HomeLibraryVisibility) throws -> [MediaItem] {
-        guard let model = models.existingValue(forKey: appState.currentHomeScopeKey) else { throw AppError.notFound }
+        guard let model = models.existingValue(forKey: appState.currentHomeModelKey) else { throw AppError.notFound }
         return try model.contentSnapshot(for: kind, visibility: visibility)
     }
 }
@@ -119,6 +156,7 @@ enum HomeRuntimeScope {
 /// Top-level view that renders one screen per `SessionState`.
 public struct RootView: View {
     @Environment(TVSearchIntentInbox.self) private var searchInbox: TVSearchIntentInbox?
+    private static let hardwareTier = HardwarePerformanceTier.resolve()
     @State private var appState: AppState
     @State private var providerSetupRouter = ManagedProviderSetupRouter()
     @State private var showSyncReceive = false
@@ -814,6 +852,10 @@ public struct RootView: View {
                             makeTraktHistoryImport: appState.makeTraktHistoryImport,
                             makeSimklHistoryImport: appState.makeSimklHistoryImport,
                             makeWetrakrHistoryImport: appState.makeWetrakrHistoryImport,
+                            mdbListHistory: MDBListHistoryActions(
+                                makeEnrollment: appState.makeMDBListHistoryImport,
+                                makeTransfer: appState.makeMDBListHistoryTransfer
+                            ),
                             makeAniListHistoryImport: appState.makeAniListHistoryImport,
                             makeMALHistoryImport: appState.makeMALHistoryImport,
                             seer: appState.seerService,
@@ -862,18 +904,25 @@ public struct RootView: View {
                             // handed them the same model, still holding rows
                             // fetched as the previous user.
                             scopeKey: appState.currentHomeScopeKey,
-                            allowsSnapshot: { [weak appState] key in
-                                guard let appState, appState.isActiveProfileAuthorized else { return false }
-                                return appState.currentHomeScopeKey == key
+                            modelKey: appState.currentHomeModelKey,
+                            makeMDBListHome: { [weak appState] in appState?.makeMDBListHome() },
+                            allowsHomeAccess: { [weak appState] key in
+                                appState?.allowsHomeAccess(to: key) == true
                             },
                             topShelf: appState.topShelfPublication,
+                            trackerWatchHistory: appState.accountsProviders.trackerWatchHistory,
                             pendingPlay: appState.pendingPlay,
                             screenshotDirector: appState.screenshotDirector,
                             mediaLinkPresentationReady: allowsStartupContentFocus && !settingsCoverPresented,
-                            resolveMediaLink: { try await appState.identityIndex.resolveMediaLink($0, accounts: $1, scope: $2) }
+                            resolveMediaLink: { try await appState.identityIndex.resolveMediaLink($0, accounts: $1, scope: $2) },
+                            startupWorkGate: appState.startupBackgroundWorkGate
                         ),
                         upcomingAccounts: { appState.upcomingAccounts },
                         upcomingWatchlist: { appState.resolvedUniversalWatchlistItems(candidates: []) },
+                        refreshWatchlist: {
+                            guard appState.isActiveProfileAuthorized else { return }
+                            await appState.refreshWatchlistOnRevisit()
+                        },
                         isAccountIncludedInActiveProfile: { appState.profileFlow.isAccountIncludedInActiveProfile($0) },
                         onSetAccountIncluded: { appState.profileFlow.setAccount($0, includedInActiveProfile: $1) },
                         onSaveProfile: { appState.profileFlow.saveProfile($0) },
@@ -988,6 +1037,8 @@ public struct RootView: View {
                 .onDisappear { settingsCoverPresented = false })
         })
         .background { AppBackground(palette: resolvedPalette) }
+        .mdbListTitleActions(service: appState.activeMDBListService)
+        .environment(\.mdbListService, appState.activeMDBListService)
         .environment(\.themePalette, resolvedPalette)
         .environment(contentRefreshCoordinator)
         .environment(\.managedProviderSetupRouter, providerSetupRouter)
@@ -1014,6 +1065,12 @@ public struct RootView: View {
             accountIDs: appState.accountsProviders.resolvedActiveAccounts.map(\.account.id)
         )
         .environment(\.detailHeaderSettings, appState.profileSettings.detailPageModel)
+        .environment(\.ratingDiscovery, RatingDiscovery(
+            scope: appState.currentHomeScopeKey,
+            accounts: appState.isActiveProfileAuthorized ? appState.accountsProviders.homeAccounts : [],
+            disabledLibraries: appState.profileSettings.homeLibraryVisibilityModel.visibility.disabledKeys,
+            online: RatingsServiceConfig.resolved().availableRatingSources
+        ))
         .environment(appState.profileSettings.libraryPresentationModel)
         .environment(\.libraryPresentationLoader, LibraryPresentationLoader(
             settings: appState.profileSettings.libraryPresentationModel,
@@ -1078,6 +1135,7 @@ public struct RootView: View {
                 systemReduceTransparency: systemReduceTransparency
             )
         )
+        .environment(\.plozzHardwareTier, Self.hardwareTier)
         // So a hairline tuned against an SDR backdrop can compensate for SDR
         // white being mapped brighter once the panel switches to HDR.
         .environment(\.plozzHDRDisplayActive, glassPerformance.budget.contentIsHDR)
@@ -1147,6 +1205,7 @@ public struct RootView: View {
                     appState.profileSettings.transparencyModel.preference.reducesTransparency(
                         systemReduceTransparency: systemReduceTransparency
                     ))
+                .environment(\.plozzHardwareTier, Self.hardwareTier)
                 .environment(appState.profilesModel)
         }
         .task {
@@ -1161,6 +1220,12 @@ public struct RootView: View {
             }
             appState.topShelfPublication.start()
             ScreenshotSeed.applyIfRequested(to: appState)
+            if !showsMarkerPreview {
+                HomeTabRuntime.preloadHomeIfAuthorized(
+                    appState: appState,
+                    homeViewModelBox: homeViewModelBox
+                )
+            }
             appState.drainWatchOutbox()
             reconcileCrashReporting()
         }
@@ -1168,7 +1233,16 @@ public struct RootView: View {
             reconcileCrashReporting()
         }
         .onChange(of: appState.isActiveProfileAuthorized) { _, authorized in
-            if authorized { appState.retryWatchOutboxIfAllowed() }
+            if authorized {
+                appState.retryWatchOutboxIfAllowed()
+            } else {
+                homeViewModelBox.discard { $0.invalidate() }
+            }
+        }
+        .onChange(of: appState.currentHomeModelKey) { previous, _ in
+            if homeViewModelBox.existingValue(forKey: previous) != nil {
+                homeViewModelBox.discard { $0.invalidate() }
+            }
         }
         .onChange(of: appState.profilesModel.activeProfileID) { _, _ in
             appState.retryWatchOutboxIfAllowed()
@@ -1236,6 +1310,10 @@ public struct RootView: View {
                     if allowed { Task { await appState.synchronizeTrackerHistoryOnForeground() } }
                 },
                 onBecameActive: {
+                    Task {
+                        guard appState.isActiveProfileAuthorized else { return }
+                        await appState.refreshWatchlistOnRevisit()
+                    }
                     appState.accountsProviders.refreshProfilePhotos()
                     appState.retryUnconfirmedCredentials()
                     appState.drainWatchOutbox()
@@ -1289,6 +1367,7 @@ public struct RootView: View {
             appState.profileSettings.transparencyModel.preference.reducesTransparency(
                 systemReduceTransparency: systemReduceTransparency
             ))
+        .environment(\.plozzHardwareTier, Self.hardwareTier)
         .environment(appState.profilesModel)
     }
     #endif
@@ -1645,9 +1724,9 @@ private struct OnboardingPageContent: View {
                     selection: selection,
                     onSetupBack: appState.isConnectingFirstProfileSource
                         ? { if ownsPage() { appState.backInProfileSetup(for: setupID, visit: setupVisit) } } : nil,
-                    onImportAll: { ownsPage() ? appState.importPlexHomeProfilesDuringOnboarding() : .failed },
-                    onSelect: { user, addAll in
-                        ownsPage() && appState.selectPlexUserDuringOnboarding(user, addAllProfiles: addAll)
+                    onImportAll: { ownsPage() ? appState.importPlexHomeProfilesDuringOnboarding(profileChoices: $0) : .failed },
+                    onSelect: { user, addAll, choices in
+                        ownsPage() && appState.selectPlexUserDuringOnboarding(user, addAllProfiles: addAll, profileChoices: choices)
                     }
                 )
             } else {

@@ -97,17 +97,17 @@ public enum PlozzAttributions {
                 "Playback is powered by AetherEngine by Vincent Herbst, under "
                 + "LGPL-3.0 with an Apple Store exception. "
                 + "Upstream: https://github.com/superuser404notfound/AetherEngine. "
-                + "Source: https://github.com/brandomoore/AetherEngine/tree/af9cc63b7cb43361bd9a4d612347ce0c13de270c",
+                + "Source: https://github.com/brandomoore/AetherEngine/tree/ffd6f631fc2107fa76acb838358557942c6538ec",
             licenses: [.init("LGPL-3.0", family: .lgpl)]
         ),
         PlozzAttribution(
             title: "FFmpeg",
             detail:
-                "FFmpeg n8.1.3 provides libavcodec, libavformat, libavutil, "
+                "FFmpeg n9.1 provides libavcodec, libavformat, libavutil, "
                 + "libswresample, libswscale and libavfilter for media decoding "
-                + "and the playback bridge. Packaged by FFmpegBuild 3.19.3. "
+                + "and the playback bridge. Packaged by FFmpegBuild 4.2.0. "
                 + "Source and component notices: "
-                + "https://github.com/superuser404notfound/FFmpegBuild/tree/3.19.3. "
+                + "https://github.com/superuser404notfound/FFmpegBuild/tree/4.2.0. "
                 + "Upstream: https://ffmpeg.org.",
             licenses: [.init("LGPL-2.1+", family: .lgpl)]
         ),
@@ -121,11 +121,11 @@ public enum PlozzAttributions {
         PlozzAttribution(
             title: "LibTrueHD",
             detail:
-                "LibTrueHD 3.2.0 supported optional spatial audio rendering in earlier builds "
+                "LibTrueHD 3.2.1 supported optional spatial audio rendering in earlier builds "
                 + "and is linked again in this personal branch build. "
                 + "By Quick104 and "
                 + "Vincent Herbst, using truehdd and oamd by Rainbaby and contributors. "
-                + "Source: https://github.com/superuser404notfound/LibTrueHD/tree/3.2.0. "
+                + "Source: https://github.com/superuser404notfound/LibTrueHD/tree/3.2.1. "
                 + "Complete notices and license texts are bundled in LibTrueHDNotices.txt, "
                 + "LibTrueHDLicense.txt and LibTrueHDApacheLicense.txt.",
             licenses: [
@@ -163,7 +163,7 @@ public enum PlozzAttributions {
             detail:
                 "AV1 video decoding uses dav1d 1.5.5 by VideoLAN and contributors. "
                 + "Source and notices are included in FFmpegBuild: "
-                + "https://github.com/superuser404notfound/FFmpegBuild/tree/3.15.0.",
+                + "https://github.com/superuser404notfound/FFmpegBuild/tree/4.2.0.",
             licenses: [.init("BSD-2-Clause", family: .bsd)]
         ),
         PlozzAttribution(
@@ -171,7 +171,7 @@ public enum PlozzAttributions {
             detail:
                 "Image scaling and color conversion use zimg 3.0.6 under the WTFPL. "
                 + "Source: https://github.com/sekrit-twc/zimg. "
-                + "License: https://github.com/superuser404notfound/FFmpegBuild/blob/3.15.0/LICENSES/zimg.WTFPL.txt."
+                + "License: https://github.com/superuser404notfound/FFmpegBuild/blob/4.2.0/LICENSES/zimg.WTFPL.txt."
         ),
         PlozzAttribution(
             title: "libzvbi",
@@ -180,7 +180,7 @@ public enum PlozzAttributions {
                 + "The library is LGPL-2.0-or-later, distributed under LGPL-2.1; "
                 + "ure.c uses the MIT license. "
                 + "Source, build modifications and notices: "
-                + "https://github.com/superuser404notfound/FFmpegBuild/tree/3.15.0/LICENSES.",
+                + "https://github.com/superuser404notfound/FFmpegBuild/tree/4.2.0/LICENSES.",
             licenses: [
                 .init("LGPL-2.1", family: .lgpl),
                 .init("MIT", family: .mit),

@@ -14,7 +14,7 @@ that every change in that PR was adopted.
 
 ## tresby
 
-16 merged or adopted PRs. [Profile](https://github.com/tresby)
+18 merged or adopted PRs. [Profile](https://github.com/tresby)
 
 - HTTP connectivity and per-stream M3U headers:
   [#62](https://github.com/brandomoore/Plozz/pull/62),
@@ -43,10 +43,13 @@ that every change in that PR was adopted.
 - Reusable UIKit Live TV programme grid and pinned time ruler:
   [#558](https://github.com/brandomoore/Plozz/pull/558), adapted from
   [43c757c6a7](https://github.com/brandomoore/Plozz/commit/43c757c6a70b4ebe421760651c9f114e0dd1df86).
+- Live HLS DVR scrub previews and HomePod audio on resume:
+  [#579](https://github.com/brandomoore/Plozz/pull/579),
+  [#580](https://github.com/brandomoore/Plozz/pull/580).
 
 ## moofone
 
-12 merged or adopted PRs. [Profile](https://github.com/moofone)
+13 merged or adopted PRs. [Profile](https://github.com/moofone)
 
 - Saved guide-index answers for IPTV guide batches:
   [#456](https://github.com/brandomoore/Plozz/pull/456), integrated with
@@ -80,6 +83,8 @@ that every change in that PR was adopted.
   [#554](https://github.com/brandomoore/Plozz/pull/554), built on
   [AetherEngine#3](https://github.com/brandomoore/AetherEngine/pull/3) and
   [AetherEngine#4](https://github.com/brandomoore/AetherEngine/pull/4).
+- Batched Apple build lease finalization and a runner-owned test log reader:
+  [#604](https://github.com/brandomoore/Plozz/pull/604).
 
 ## kristofferR
 
@@ -150,6 +155,26 @@ the published integration commit omitted it. Its history has not been rewritten.
 - Restoring Picture in Picture to the player on app return:
   [#398](https://github.com/brandomoore/Plozz/pull/398).
 
+## lenisko
+
+2 merged or adopted PRs. [Profile](https://github.com/lenisko)
+
+- Smoother transitions into playback and back to the detail page:
+  [#564](https://github.com/brandomoore/Plozz/pull/564), integrated in
+  [d5435cd406](https://github.com/brandomoore/Plozz/commit/d5435cd406dafa2e6fa234663e9434dcc59538e6).
+- Optional transport feedback for remote jumps, returning focus to Metadata Providers,
+  and explicit side-by-side Apple TV build names, adapted from
+  [#588](https://github.com/brandomoore/Plozz/pull/588).
+
+## Fletcher-Alderton
+
+1 merged or adopted PR. [Profile](https://github.com/Fletcher-Alderton)
+
+- Mouse movement and cursor hiding for the iPad player on Mac:
+  [#612](https://github.com/brandomoore/Plozz/pull/612), adapted from
+  [f02bfd3b39](https://github.com/brandomoore/Plozz/commit/f02bfd3b392f1380b4b744d6484e87c2334e7544)
+  to use UIKit's pointer API.
+
 ## gbballpack
 
 1 merged or adopted PR. [Profile](https://github.com/gbballpack)
@@ -158,13 +183,21 @@ the published integration commit omitted it. Its history has not been rewritten.
   [#525](https://github.com/brandomoore/Plozz/pull/525), integrated in
   [0e56040387](https://github.com/brandomoore/Plozz/commit/0e56040387e25f73833590636c563ffc5128b4c1).
 
-## lenisko
+## pkajaba
 
-1 merged or adopted PR. [Profile](https://github.com/lenisko)
+1 merged or adopted PR. [Profile](https://github.com/pkajaba)
 
-- Smoother transitions into playback and back to the detail page:
-  [#564](https://github.com/brandomoore/Plozz/pull/564), integrated in
-  [d5435cd406](https://github.com/brandomoore/Plozz/commit/d5435cd406dafa2e6fa234663e9434dcc59538e6).
+- Automatic Picture in Picture for playing videos on iPhone and iPad,
+  including the per-profile setting, Settings search, and regression tests:
+  [#614](https://github.com/brandomoore/Plozz/pull/614).
+
+## sumps71
+
+1 merged or adopted PR. [Profile](https://github.com/sumps71)
+
+- Preventing an accidental Apple TV player exit when Back overlaps controls
+  auto-hide: [#613](https://github.com/brandomoore/Plozz/pull/613), adapted as a
+  short Back guard without a setting or confirmation dialog.
 
 ## teymourb
 
@@ -173,6 +206,13 @@ the published integration commit omitted it. Its history has not been rewritten.
 - Preserving Dolby Vision conversion for confirmed Profile 7 MEL:
   [#418](https://github.com/brandomoore/Plozz/pull/418), integrated in
   [808dcd7f18](https://github.com/brandomoore/Plozz/commit/808dcd7f1803a90681d4e3de8fece80d905ce9a1).
+
+## tobiasosDev
+
+1 merged or adopted PR. [Profile](https://github.com/tobiasosDev)
+
+- Faster Apple TV startup, Home row navigation, poster rendering and season
+  browsing: [#598](https://github.com/brandomoore/Plozz/pull/598).
 
 ## Keeping credit intact
 

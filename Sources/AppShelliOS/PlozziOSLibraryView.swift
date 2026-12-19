@@ -1,7 +1,9 @@
 #if os(iOS)
 import CoreModels
 import CoreUI
+import AppRuntime
 import FeatureHomeCore
+import FeatureSettings
 import Observation
 import SwiftUI
 
@@ -201,6 +203,32 @@ struct PlozziOSLibraryCard: View {
     }
 }
 
+struct PlozziOSEditLibraryView: View {
+    let appModel: PlozziOSAppModel
+    var initialLibrary: AggregatedLibrary?
+    var parentalAccess: () -> Bool = { false }
+
+    var body: some View {
+        if appModel.isActiveProfileAuthorized, !appModel.isOfflineMode,
+           !appModel.managementRequiresParentalPIN || parentalAccess() {
+            LibraryPresentationSettingsView(
+                model: appModel.settings.libraryPresentation, cards: appModel.settings.cardStyle,
+                visibility: appModel.settings.homeVisibility,
+                accounts: appModel.accountsProviders.resolvedActiveAccounts.filter {
+                    $0.provider.kind != .mediaShare && $0.provider.kind != .iptv
+                },
+                loader: LibraryPresentationLoader(
+                    settings: appModel.settings.libraryPresentation, namespace: appModel.profiles.activeNamespace
+                ),
+                initialLibrary: initialLibrary
+            )
+            .id(appModel.navigationLibrariesScopeKey)
+        } else {
+            ContentUnavailableView("Setting unavailable", systemImage: "lock")
+        }
+    }
+}
+
 struct PlozziOSLibraryGridView: View {
     @Environment(PlozziOSAppModel.self) private var appModel
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -222,6 +250,16 @@ struct PlozziOSLibraryGridView: View {
     /// carries it explicitly, like every other dependency on this route.
     private let scanStatus: ShareScanStatusModel?
     private let isCombinedLibrary: Bool
+    private let libraryKey: String?
+    @State private var editingLibrary = false
+
+    private var editableLibrary: AggregatedLibrary? {
+        guard let libraryKey, !isCombinedLibrary, appModel.allowsHomeContentAccess,
+              !appModel.managementRequiresParentalPIN, !appModel.isOfflineMode,
+              let library = appModel.visibleNavigationLibraries.first(where: { $0.key == libraryKey }),
+              LibraryPresentationSettingsView.supportsEditing(library) else { return nil }
+        return library
+    }
 
     init(
         viewModel: LibraryBrowseViewModel,
@@ -229,7 +267,8 @@ struct PlozziOSLibraryGridView: View {
         provider: any MediaProvider,
         settings: PlozziOSSettingsModel,
         scanStatus: ShareScanStatusModel? = nil,
-        isCombinedLibrary: Bool = false
+        isCombinedLibrary: Bool = false,
+        libraryKey: String? = nil
     ) {
         _viewModel = State(initialValue: viewModel)
         self.title = title
@@ -237,6 +276,7 @@ struct PlozziOSLibraryGridView: View {
         self.settings = settings
         self.scanStatus = scanStatus
         self.isCombinedLibrary = isCombinedLibrary
+        self.libraryKey = libraryKey
     }
 
     var body: some View {
@@ -297,9 +337,7 @@ struct PlozziOSLibraryGridView: View {
                viewModel.recommendationState.value != nil {
                 VStack(alignment: .leading, spacing: 12) {
                     InlineErrorMessage(Text(error.userMessage))
-                    ContentFailureActions(report: viewModel.recommendationDiagnostic.map(PlaybackDiagnosticReport.library)) {
-                        Task { await viewModel.loadRecommendations() }
-                    }
+                    recommendationFailureActions
                 }
                 .padding()
                 .background(.regularMaterial)
@@ -311,9 +349,7 @@ struct PlozziOSLibraryGridView: View {
                     }
                     Text(viewModel.queryMessage ?? error.userMessage)
                         .plozzForeground(.secondary)
-                    ContentFailureActions(report: viewModel.browseDiagnostic.map(PlaybackDiagnosticReport.library)) {
-                        Task { await viewModel.retryFailedPages() }
-                    }
+                    libraryFailureActions(error, diagnostic: viewModel.browseDiagnostic, retry: viewModel.retryFailedPages)
                 }
                 .padding()
                 .background(.regularMaterial)
@@ -322,6 +358,10 @@ struct PlozziOSLibraryGridView: View {
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 queryControls.labelStyle(.iconOnly)
+                if editableLibrary != nil {
+                    Button("Edit library", systemImage: "pencil") { editingLibrary = true }
+                        .accessibilityIdentifier("library-edit")
+                }
             }
             if let library = viewModel.fileBrowserLibrary {
                 ToolbarItem(placement: .primaryAction) {
@@ -334,6 +374,16 @@ struct PlozziOSLibraryGridView: View {
                         Label("Browse Files", systemImage: "folder")
                     }
                 }
+            }
+        }
+        .plozzSheet(isPresented: $editingLibrary) {
+            NavigationStack {
+                PlozziOSEditLibraryView(appModel: appModel, initialLibrary: editableLibrary)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Close", systemImage: "xmark") { editingLibrary = false }
+                        }
+                    }
             }
         }
         .task { await viewModel.loadFirstPageIfNeeded() }
@@ -358,6 +408,11 @@ struct PlozziOSLibraryGridView: View {
                 viewModel.applyWatchedState(mutation)
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .libraryTitleWatchStateDidCommit)) { note in
+            if let commit = note.object as? LibraryTitleWatchCommit {
+                viewModel.watchWriteDidCommit(commit)
+            }
+        }
     }
 
     @ViewBuilder
@@ -371,10 +426,13 @@ struct PlozziOSLibraryGridView: View {
         case .loaded(let loaded):
             let sections = viewModel.visibleRecommendedRows(loaded)
             if sections.isEmpty {
-                ContentUnavailableView(
-                    "No visible rows", systemImage: "rectangle.grid.1x2",
-                    description: Text("Show rows in Settings > Screens & Navigation > Customize Libraries.")
-                )
+                ContentUnavailableView {
+                    Label("No visible rows", systemImage: "rectangle.grid.1x2")
+                } actions: {
+                    if editableLibrary != nil {
+                        Button("Edit library") { editingLibrary = true }.plozzInlineActionButton()
+                    }
+                }
             }
             VStack(alignment: .leading, spacing: PlozziOSMediaRailLayout.sectionGap(metrics: metrics)) {
                 ForEach(sections) { section in
@@ -387,6 +445,7 @@ struct PlozziOSLibraryGridView: View {
                         onSelect: { selectedRecommendedItem = .init(item: $0, source: $1) }
                     )
                     .environment(\.plozzArtworkArea, section.id == "continueWatching" ? .continueWatching : .recommended)
+                    .mediaItemActionContext(.init(isWatchHistoryRow: section.isWatchHistory))
                 }
             }
         case .failed(let error):
@@ -398,9 +457,7 @@ struct PlozziOSLibraryGridView: View {
                 }
                 Text(error.userMessage)
             } actions: {
-                ContentFailureActions(report: viewModel.recommendationDiagnostic.map(PlaybackDiagnosticReport.library)) {
-                    Task { await viewModel.loadRecommendations() }
-                }
+                recommendationFailureActions
             }
         }
     }
@@ -473,10 +530,25 @@ struct PlozziOSLibraryGridView: View {
                 }
                 Text(viewModel.queryMessage ?? error.userMessage)
             } actions: {
-                ContentFailureActions(report: viewModel.browseDiagnostic.map(PlaybackDiagnosticReport.library)) {
-                    Task { await viewModel.loadFirstPage() }
-                }
+                libraryFailureActions(error, diagnostic: viewModel.browseDiagnostic) { await viewModel.loadFirstPage() }
             }
+        }
+    }
+
+    private var recommendationFailureActions: some View {
+        libraryFailureActions(viewModel.recommendationsServerUnreachable ? .serverUnreachable : nil,
+                              diagnostic: viewModel.recommendationDiagnostic, retry: viewModel.loadRecommendations)
+    }
+
+    @ViewBuilder
+    private func libraryFailureActions(
+        _ error: AppError?, diagnostic: LibraryLoadDiagnostic?, retry: @escaping () async -> Void
+    ) -> some View {
+        if !appModel.isOfflineMode, error == .serverUnreachable, let server = viewModel.singleSourceServer, server.provider == .plex {
+            PlozziOSPlexNetworkRecovery(server: server, failure: .serverUnreachable, retry: retry)
+        }
+        ContentFailureActions(report: diagnostic.map(PlaybackDiagnosticReport.library)) {
+            Task { await retry() }
         }
     }
 

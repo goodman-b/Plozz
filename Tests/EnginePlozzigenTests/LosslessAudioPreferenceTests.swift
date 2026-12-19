@@ -4,8 +4,64 @@ import FeaturePlayback
 import XCTest
 @testable import EnginePlozzigen
 
+// Fork semantics (atmos-heights-back): on tvOS 26+ an audible, non-session-sharing on-demand
+// load renders object audio as APAC 7.1.4; every other platform/path keeps upstream `.off`.
+// The 079.2 HDMI passthrough options are additive: AetherEngine gives a passthrough-carried
+// track precedence per track (SoftwareAudioProducerFactory), so rendering stays APAC here.
+private func forkExpectedObjectAudioRendering(audible: Bool = true, shares: Bool = false) -> ObjectAudioRendering {
+    #if os(tvOS)
+    if #available(tvOS 26.0, *), audible, !shares { return .apac(.l714) }
+    #endif
+    return .off
+}
+
 @MainActor
 final class LosslessAudioPreferenceTests: XCTestCase {
+    #if os(tvOS)
+    func testHDMIOptionsAreAdditiveAndPreserveTheDecodedFallback() throws {
+        let engine = try PlozzigenVideoEngine(losslessAudioPreference: { false })
+        defer { engine.stop() }
+        var movie = request
+        XCTAssertFalse(engine.onDemandLoadOptions(for: movie).audioBitstreamPassthrough)
+        for provider: ProviderKind in [.jellyfin, .emby, .plex, .silo, .mediaShare] {
+            movie.sourceProvider = provider
+            for mode in HDMIAudioPassthrough.allCases {
+                movie.hdmiAudioPassthrough = mode
+                let options = engine.onDemandLoadOptions(for: movie)
+                XCTAssertEqual(options.audioBitstreamPassthrough, mode != .off)
+                XCTAssertEqual(options.audioBitstreamPassthroughLossless, mode == .includeLossless)
+                XCTAssertEqual(options.audioBridgeMode, .surroundCompat)
+                // Fork: audible non-shared on-demand loads keep the APAC height render even
+                // with passthrough on — the engine bitstreams only the tracks it can carry.
+                XCTAssertEqual(options.objectAudioRendering, forkExpectedObjectAudioRendering())
+            }
+        }
+    }
+
+    func testReceiverOutputNeverAppliesToPreviewsSharedSessionsOrLivePlayback() throws {
+        let engine = try PlozzigenVideoEngine()
+        defer { engine.stop() }
+        var movie = request
+        movie.hdmiAudioPassthrough = .includeLossless
+        func assertDecoded(_ options: LoadOptions) {
+            XCTAssertFalse(options.audioBitstreamPassthrough)
+            XCTAssertFalse(options.audioBitstreamPassthroughLossless)
+        }
+        for policy in [LiveChannelOutputPolicy(isAudible: false), .init(sharesAudioSession: true)] {
+            assertDecoded(engine.onDemandLoadOptions(for: movie, outputPolicy: policy))
+            var reload = engine.onDemandLoadOptions(for: movie)
+            PlozzigenVideoEngine.applyLiveOutputPolicy(policy, to: &reload)
+            assertDecoded(reload)
+        }
+        var trailer = movie
+        trailer.item.isTrailer = true
+        assertDecoded(engine.onDemandLoadOptions(for: trailer))
+        movie.suppressOrdinaryWatchReporting = true
+        assertDecoded(engine.onDemandLoadOptions(for: movie))
+        assertDecoded(engine.liveLoadOptions(httpHeaders: [:]))
+    }
+    #endif
+
     func testNewAndUpgradingDevicesUseLosslessForEverySourceChannelCount() throws {
         let engine = try PlozzigenVideoEngine(losslessAudioPreference: {
             LosslessAudioSettingsStore.defaultEnabled

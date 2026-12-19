@@ -4,10 +4,11 @@ import Foundation
 
 public final class IPTVProvider: MediaProvider, CapabilityReporting, MediaSortFieldProviding,
     ServerLiveTVProviding, ProviderHTTPResourceResolving, PlayedStateWriting,
-    ResumeStateWriting, ContinueWatchingRemovable, ProviderTeardown, Sendable {
+    ResumeStateWriting, ContinueWatchingRemovable, ProviderTeardown, VideoPlaybackSessionReleasing, Sendable {
     public let kind: ProviderKind = .iptv
     public var usesLocalWatchStateOnly: Bool { true }
     public let session: UserSession
+    public var trackerWatchHistory: TrackerWatchHistory? { context.trackerWatchHistory }
     public let usesPerChannelLiveTVGuide: Bool
     private let context: ProviderResolutionContext
     private let client: IPTVClient
@@ -203,8 +204,8 @@ public final class IPTVProvider: MediaProvider, CapabilityReporting, MediaSortFi
         guard record.item.kind == .movie || record.item.kind == .episode || record.item.kind == .video else {
             throw AppError.notFound
         }
-        let item = await applyingWatch([record.item])[0]
         let locator = try await open(itemID, record: record)
+        let item = await applyingWatch([record.item])[0]
         return PlaybackRequest(
             item: item, playbackSource: .authenticatedHTTP(locator),
             playSessionID: locator.playSessionID, startPosition: item.resumePosition ?? 0,
@@ -231,12 +232,18 @@ public final class IPTVProvider: MediaProvider, CapabilityReporting, MediaSortFi
         if event == .stop, let session = progress.playSessionID { await playback.close(session) }
     }
 
+    public func releaseVideoPlaybackSession(itemID: String, sessionID: String) async throws {
+        _ = try await playback.recordEvent(.stop, sessionID: sessionID, itemID: itemID)
+        await playback.close(sessionID)
+    }
+
     public func setPlayed(_ played: Bool, itemID: String) async throws {
         try await setPlayed(played, itemID: itemID, capturedAt: Date())
     }
 
     public func setPlayed(_ played: Bool, itemID: String, capturedAt: Date) async throws {
         let record = try await client.record(itemID)
+        try await WatchMutationDeliveryAuthorization.check()
         if record.item.kind == .series || record.item.kind == .season {
             for child in try await children(of: itemID) {
                 try await setPlayed(played, itemID: child.id, capturedAt: capturedAt)
@@ -313,6 +320,12 @@ public final class IPTVProvider: MediaProvider, CapabilityReporting, MediaSortFi
     }
 
     public func liveTVGuide(channelIDs: [String], from: Date, to: Date) async throws -> [ServerLiveTVProgramme] {
+        try await liveTVGuide(channelIDs: channelIDs, from: from, to: to, onPreview: nil)
+    }
+
+    public func liveTVGuide(
+        channelIDs: [String], from: Date, to: Date, onPreview: ServerLiveTVGuidePreview?
+    ) async throws -> [ServerLiveTVProgramme] {
         guard from < to, to.timeIntervalSince(from) <= 172_800, channelIDs.count <= 2_000 else {
             throw ServerLiveTVError.invalidGuideWindow
         }
@@ -323,7 +336,7 @@ public final class IPTVProvider: MediaProvider, CapabilityReporting, MediaSortFi
         let diagnostics = IPTVGuideDiagnostics(credential: client.credential, channels: channelIDs.count)
         do {
             let programmes = try await IPTVHTTP.$performanceMetrics.withValue(metrics) {
-                try await retrieveGuide(channelIDs: channelIDs, from: from, to: to, diagnostics: diagnostics)
+                try await retrieveGuide(channelIDs: channelIDs, from: from, to: to, diagnostics: diagnostics, onPreview: onPreview)
             }
             try Task.checkCancellation()
             diagnostics.finish(rows: programmes.count)
@@ -341,12 +354,18 @@ public final class IPTVProvider: MediaProvider, CapabilityReporting, MediaSortFi
                 IPTVPerformanceMetrics.outcome(for: error),
                 metrics: .init(bytes: counts?.bytes, rows: partial?.programmes.count, requests: counts?.requests)
             )
+            if let refusal = error as? IPTVError, refusal == .authentication || refusal == .expired {
+                // A fresh saved index must not immediately resurrect listings after denial.
+                await client.discardGuideAnswers()
+                await guideIndex?.invalidate()
+                throw refusal == .authentication ? ServerLiveTVError.permissionDenied : .subscriptionRequired
+            }
             throw error
         }
     }
 
     private func retrieveGuide(
-        channelIDs: [String], from: Date, to: Date, diagnostics: IPTVGuideDiagnostics
+        channelIDs: [String], from: Date, to: Date, diagnostics: IPTVGuideDiagnostics, onPreview: ServerLiveTVGuidePreview?
     ) async throws -> [ServerLiveTVProgramme] {
         let credential = client.credential
         guard credential.mode == .xtream, credential.explicitGuideURLs.isEmpty else {
@@ -376,9 +395,16 @@ public final class IPTVProvider: MediaProvider, CapabilityReporting, MediaSortFi
             requestedIDs.flatMap { byChannel[$0] ?? [] }
         }
         // Native listings use stream IDs, even when the channel has no XMLTV guide ID.
+        var preview = onPreview
         for id in requestedIDs where !covered.contains(id) {
             try Task.checkCancellation()
             if await client.hasEmptyGuideAnswer(id) { continue }
+            if let publish = preview, !batch.isEmpty {
+                guard try await client.guideLineupStillMatches(lineup) else { throw CancellationError() }
+                try await publish(batch)
+                try Task.checkCancellation()
+                preview = nil
+            }
             let request = IPTVGuideDiagnostics.Request()
             do {
                 let rows = try await IPTVGuideDiagnostics.$request.withValue(request) {
@@ -682,6 +708,9 @@ public final class IPTVProvider: MediaProvider, CapabilityReporting, MediaSortFi
     }
 
     private func applyingWatch(_ items: [MediaItem]) async -> [MediaItem] {
+        if let trackerWatchHistory, trackerWatchHistory.enabled {
+            return items.map { trackerWatchHistory.project($0.taggingSource(context.accountID)) }
+        }
         let records = await watch.records(for: items.map(\.id))
         return items.map { original in
             var item = original
@@ -692,7 +721,7 @@ public final class IPTVProvider: MediaProvider, CapabilityReporting, MediaSortFi
                 item.lastPlayedAt = record.updatedAt
                 item.runtime = record.duration ?? item.runtime
             }
-            return item
+            return projectingWatchHistory(item)
         }
     }
 }

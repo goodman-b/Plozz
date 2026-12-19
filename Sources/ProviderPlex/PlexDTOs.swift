@@ -49,10 +49,23 @@ struct PlexMediaContainerResponse: Decodable {
     let MediaContainer: PlexMediaContainer
 }
 
+struct PlexWatchlistUserStateResponse: Decodable {
+    struct Container: Decodable {
+        let UserState: [State]
+    }
+    struct State: Decodable {
+        let ratingKey: String
+        @LenientInt var watchlistedAt: Int?
+    }
+    let MediaContainer: Container
+}
+
 struct PlexMediaContainer: Decodable {
     let size: Int?
     let totalSize: Int?
     let offset: Int?
+    // Section-scoped lists usually put this on the container instead of each movie.
+    @LenientInt var librarySectionID: Int?
     let Metadata: [PlexMetadata]?
     let Directory: [PlexDirectory]?
     /// Per-library promoted "hubs" (`/hubs/sections/{id}`): Recently Added, On
@@ -174,6 +187,7 @@ struct PlexMetadata: Decodable {
     /// For an episode, the ratingKey of its season (parent) and series
     /// (grandparent) — used to offer "Go to Season" / "Go to Series" jumps.
     let parentRatingKey: String?
+    let parentKey: String?
     let grandparentRatingKey: String?
     let summary: String?
     /// Short marketing tagline (Plex records a single `tagline` attribute on
@@ -267,6 +281,15 @@ struct PlexMetadata: Decodable {
     let Marker: [PlexMarker]?
     let Chapter: [PlexChapter]?
     let Preferences: PlexItemPreferences?
+
+    var isServerClip: Bool {
+        guard type == "clip" || type == "video", ratingKey?.isEmpty == false else { return false }
+        let guid = guid?.lowercased() ?? ""
+        guard !guid.hasPrefix("iva://"), !guid.hasPrefix("provider://") else { return false }
+        return Media?.contains(where: { media in
+            media.Part?.contains(where: { $0.key?.lowercased().hasPrefix("/services/iva/") == true }) == true
+        }) != true
+    }
 }
 
 struct PlexChapter: Decodable {
@@ -453,6 +476,8 @@ struct PlexMarker: Decodable {
 struct PlexPart: Decodable {
     @LenientInt var id: Int?
     let key: String?           // e.g. "/library/parts/123/16000/file.mkv"
+    let accessible: Bool?
+    let exists: Bool?
     /// Absolute filesystem path of the file, e.g.
     /// `/data/Movies/Movie (2009)/Movie (2009) Extended Bluray-2160p.mkv`. Its
     /// basename is the release name we parse for the source quality (Remux /
@@ -466,6 +491,24 @@ struct PlexPart: Decodable {
     /// "video preview thumbnails"; drives Plozz's scrubbing previews.
     let indexes: String?
     let Stream: [PlexStream]?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, key, accessible, exists, file, size, duration, container, indexes, Stream
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        _id = try c.decode(LenientInt.self, forKey: .id)
+        key = try c.decodeIfPresent(String.self, forKey: .key)
+        accessible = c.flexibleBool(.accessible)
+        exists = c.flexibleBool(.exists)
+        file = try c.decodeIfPresent(String.self, forKey: .file)
+        size = try c.decodeIfPresent(Int64.self, forKey: .size)
+        duration = try c.decodeIfPresent(Int.self, forKey: .duration)
+        container = try c.decodeIfPresent(String.self, forKey: .container)
+        indexes = try c.decodeIfPresent(String.self, forKey: .indexes)
+        Stream = try c.decodeIfPresent([PlexStream].self, forKey: .Stream)
+    }
 }
 
 struct PlexStream: Decodable {

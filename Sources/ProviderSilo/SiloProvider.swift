@@ -24,6 +24,7 @@ extension SiloProvider: ServerProfilePhotoProviding {
 public final class SiloProvider: MediaProvider, CapabilityReporting, MediaSortFieldProviding, ServerAddressUpdating, ServerProfilePINVerifying, Sendable {
     public let kind: ProviderKind = .silo
     public let session: UserSession
+    public let trackerWatchHistory: TrackerWatchHistory?
     public let accountID: String
     public let credentialRevision: CredentialRevision
     let client: SiloClient
@@ -47,6 +48,7 @@ public final class SiloProvider: MediaProvider, CapabilityReporting, MediaSortFi
         addressProbe: any HTTPClient = URLSessionHTTPClient(session: .plozzDiscovery)
     ) throws {
         session = context.session
+        trackerWatchHistory = context.trackerWatchHistory
         accountID = context.accountID
         credentialRevision = context.credentialRevision
         client = try SiloClient(context: context, store: credentials, http: http, addressProbe: addressProbe)
@@ -76,6 +78,7 @@ public final class SiloProvider: MediaProvider, CapabilityReporting, MediaSortFi
     public func items(in containerID: String, kind: MediaItemKind, page: PageRequest) async throws -> MediaPage {
         guard page.startIndex >= 0, page.limit > 0 else { throw AppError.invalidResponse }
         if page.sort.field == .lastEpisodeDateAdded && kind != .series { throw AppError.invalidResponse }
+        if let projected = try await projectedLibraryPage(in: containerID, kind: kind, page: page) { return projected }
         return try await catalogPage(
             [URLQueryItem(name: "library_id", value: containerID),
              URLQueryItem(name: "type", value: kind.rawValue)],
@@ -134,7 +137,7 @@ public final class SiloProvider: MediaProvider, CapabilityReporting, MediaSortFi
                 var child = map($0, kind: .season)
                 child.seriesID = itemID
                 child.parentTitle = parent.title
-                return child
+                return projectingWatchHistory(child)
             }
         }
         if parent.kind == .season {
@@ -145,7 +148,7 @@ public final class SiloProvider: MediaProvider, CapabilityReporting, MediaSortFi
                 child.seriesID = parent.seriesID
                 child.seasonID = itemID
                 child.parentTitle = parent.parentTitle
-                return child
+                return projectingWatchHistory(child)
             }
         }
         throw AppError.notFound
@@ -177,21 +180,10 @@ public final class SiloProvider: MediaProvider, CapabilityReporting, MediaSortFi
     }
 
     public func continueWatching(limit: Int, inLibraries libraryIDs: [String]?) async throws -> [MediaItem] {
-        try await historyItems(limit: limit, libraryIDs: libraryIDs, forHome: false)
-    }
-
-    public func homeContinueWatching(
-        limit: Int, inLibraries libraryIDs: [String]?, separateNextUp: Bool
-    ) async throws -> [MediaItem] {
-        try await historyItems(limit: limit, libraryIDs: libraryIDs, forHome: true)
-    }
-
-    private func historyItems(limit: Int, libraryIDs: [String]?, forHome: Bool) async throws -> [MediaItem] {
         guard limit > 0 else { return [] }
         let scopes: [String?] = libraryIDs.map { $0.map(Optional.some) } ?? [nil]
         guard !scopes.isEmpty else { return [] }
         var result: [MediaItem] = []
-        var briefByID: [String: MediaItem] = [:]
         var seen = Set<String>()
         var requested = Set<String>()
         for scope in scopes {
@@ -238,9 +230,7 @@ public final class SiloProvider: MediaProvider, CapabilityReporting, MediaSortFi
                         return items
                     }
                     for item in items {
-                        if forHome, !ContinueWatchingPolicy.admits(item) {
-                            briefByID[item.id] = item
-                        } else if seen.insert(item.id).inserted {
+                        if seen.insert(item.id).inserted {
                             scopeCount += 1
                             result.append(item)
                         }
@@ -252,6 +242,7 @@ public final class SiloProvider: MediaProvider, CapabilityReporting, MediaSortFi
         }
         let sections: SiloSections = try await client.request("/home/sections")
         var parentSeries: [String: MediaItem] = [:]
+        var serverMembers = Set<String>()
         for section in sections.sections where ["continue_watching", "next_up"].contains(section.section_type) {
             for dto in section.items {
                 let summary = map(dto)
@@ -262,12 +253,7 @@ public final class SiloProvider: MediaProvider, CapabilityReporting, MediaSortFi
                     parentSeries[summary.id] = parent
                 }
                 let playableID = dto.play_content_id ?? dto.content_id
-                if let brief = briefByID[playableID] {
-                    if section.section_type == "next_up", brief.kind == .episode, seen.insert(playableID).inserted {
-                        result.append(ContinueWatchingPolicy.presentingNextUp(brief))
-                    }
-                    continue
-                }
+                serverMembers.insert(playableID)
                 guard !seen.contains(playableID), !requested.contains(playableID) else { continue }
                 var candidate = summary
                 if let target = dto.play_content_id, target != dto.content_id {
@@ -282,17 +268,12 @@ public final class SiloProvider: MediaProvider, CapabilityReporting, MediaSortFi
                     candidate.libraryID = membership
                 }
                 guard candidate.kind == .movie || candidate.kind == .episode else { continue }
-                if forHome, section.section_type == "next_up" {
-                    candidate = ContinueWatchingPolicy.presentingNextUp(candidate)
-                }
-                guard !forHome || ContinueWatchingPolicy.admits(candidate) else {
-                    briefByID[candidate.id] = candidate
-                    continue
-                }
                 if seen.insert(candidate.id).inserted { result.append(candidate) }
             }
         }
         for index in result.indices {
+            // /progress also contains dismissed titles. Only a Home section confirms membership.
+            result[index].isServerWatchHistoryMember = serverMembers.contains(result[index].id)
             guard let seriesID = result[index].seriesID, let parent = parentSeries[seriesID] else { continue }
             result[index] = inheritingSeriesArtwork(result[index], from: parent)
         }
@@ -419,19 +400,11 @@ public final class SiloProvider: MediaProvider, CapabilityReporting, MediaSortFi
     }
 
     private func shortTitleMatches(_ title: String, kind: MediaItemKind, libraryID: String, limit: Int) async throws -> [MediaItem] {
-        struct Rule: Encodable { let field = "title"; let op = "contains"; let value: String }
-        struct Group: Encodable { let match = "all"; let rules: [Rule] }
-        struct Query: Encodable {
-            let source = "query"
-            let library_id: String
-            let type: String
-            let limit: Int
-            let skip_total = true
-            let groups: [Group]
-        }
         struct Page: Decodable { let items: [SiloItem] }
-        let budget = min(limit, 200)
-        let query = Query(library_id: libraryID, type: kind.rawValue, limit: budget, groups: [Group(rules: [Rule(value: title)])])
+        let budget = min(limit, SiloCatalogRuleQuery.maximumLimit)
+        let query = SiloCatalogRuleQuery(library_id: libraryID, type: kind.rawValue, limit: budget,
+                                         groups: [.init(rules: [.init(field: "title", op: "contains", value: title)])],
+                                         skip_total: true)
         let page: Page = try await client.request("/catalog/query", method: .post, body: JSONEncoder().encode(query))
         return page.items.prefix(budget).map { mapCatalogItem($0, libraryID: libraryID) }
     }
@@ -506,7 +479,7 @@ public final class SiloProvider: MediaProvider, CapabilityReporting, MediaSortFi
         try await catalogDTOs(query, limit: limit).map { mapCatalogItem($0, libraryID: libraryID) }
     }
 
-    private func mapCatalogItem(_ dto: SiloItem, libraryID: String?) -> MediaItem {
+    func mapCatalogItem(_ dto: SiloItem, libraryID: String?) -> MediaItem {
         var item = map(dto, libraryID: libraryID)
         // Native catalog ID fields carry the same available IDs as detail.
         // An encoded content-ID anchor alone still needs the legacy fallback.
@@ -622,7 +595,7 @@ public final class SiloProvider: MediaProvider, CapabilityReporting, MediaSortFi
         } else {
             progress = Self.playbackFraction(position: position, duration: runtime) ?? dto.sort_metrics?.progress_ratio
         }
-        return MediaItem(
+        let item = MediaItem(
             id: dto.content_id, title: dto.title, originalTitle: dto.original_title,
             kind: itemKind, isExtra: isExtra,
             overview: dto.overview, parentTitle: dto.series_title,
@@ -660,6 +633,7 @@ public final class SiloProvider: MediaProvider, CapabilityReporting, MediaSortFi
                     }
                 }
             ))
+        return projectingWatchHistory(item)
     }
 
     static func playbackFraction(position: Double?, duration: Double?) -> Double? {
@@ -810,7 +784,34 @@ extension SiloProvider: SeriesResumeProviding, SeriesIdentityProviding {
     }
 }
 
-extension SiloProvider: WatchStateProviding, ResumeStateWriting, WatchlistProviding {
+extension SiloProvider: ContinueWatchingRemovable, WatchStateProviding, ResumeStateWriting, WatchlistProviding {
+    public func removeFromContinueWatching(itemID: String) async throws {
+        let sections: SiloSections = try await client.request("/home/sections")
+        for section in sections.sections where ["continue_watching", "next_up"].contains(section.section_type) {
+            guard let card = section.items.first(where: { ($0.play_content_id ?? $0.content_id) == itemID }) else { continue }
+            let fields: [String: String]
+            let surface: String
+            let sectionKind: ServerHomeSection.Kind = section.section_type == "continue_watching" ? .continueWatching : .nextUp
+            let kind = card.historyKind(in: sectionKind)
+            if kind == .continueWatching, let stamp = card.progress_updated_at {
+                fields = ["progress_updated_at": stamp]
+                surface = "continue_watching"
+            } else if kind == .nextUp, let series = card.series_id ?? (card.type == "series" ? card.content_id : nil) {
+                fields = ["series_id": series]
+                surface = "next_up"
+            } else {
+                throw AppError.invalidResponse
+            }
+            try await WatchMutationDeliveryAuthorization.check()
+            try await client.send(
+                "/home/dismissals/\(surface)/\(try SiloAPI.pathComponent(itemID))",
+                method: .put, body: try JSONEncoder().encode(fields)
+            )
+            return
+        }
+        // Already absent from both native surfaces (including a retried delivery).
+    }
+
     public func setPlayed(_ played: Bool, itemID: String) async throws {
         try await client.send("/watched/\(try SiloAPI.pathComponent(itemID))", method: played ? .post : .delete)
     }

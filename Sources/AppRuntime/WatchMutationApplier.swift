@@ -2,6 +2,28 @@ import Foundation
 import CoreModels
 import TraktService
 
+extension WatchStateReconciler {
+    public func reportPlaybackSample(
+        _ sample: TrackerPlaybackSample, serverScope: WatchMutationServerScope,
+        publicMetaDB: String?, mdbList: String?
+    ) async {
+        var accepted = false
+        if let publicMetaDB {
+            accepted = enqueueTrackerPlayback(.init(sample: sample, trackerID: "publicmetadb",
+                                                    connectionID: publicMetaDB, serverScope: serverScope))
+        }
+        // Live MDBList progress uses /scrobble/start. Only stop or a completed
+        // checkpoint is terminal; never interrupt a running session with a pause.
+        if let mdbList, sample.isPersonalVideo != true, sample.isFinal || sample.isComplete {
+            let queued = enqueueTrackerPlayback(.init(sample: sample, trackerID: "mdblist",
+                                                       connectionID: mdbList, serverScope: serverScope),
+                                                completionIsTerminal: true)
+            accepted = accepted || queued
+        }
+        if accepted { await drain() }
+    }
+}
+
 /// Concrete ``WatchMutationApplying`` for either app: resolves an `accountID` to its
 /// live `MediaProvider` (on the main actor) and performs the played / resume write,
 /// and mirrors finished watches through injected tracker closures.
@@ -32,6 +54,7 @@ public struct AppShellWatchMutationApplier: WatchMutationAuthorizationEnforcing 
     private let applyAniList: @Sendable (TraktScrobbleIntent) async throws -> Void
     private let applyMAL: @Sendable (TraktScrobbleIntent) async throws -> Void
     private let applyTrackerPlayback: @Sendable (TrackerPlaybackDelivery) async throws -> Void
+    private let applyTrackerEdit: @Sendable (TrackerHistoryEdit) async throws -> Void
     /// The **active** `Account.id`s (the set the identity index warms and that
     /// Home/Search fan out over), so episode twin expansion knows which *other*
     /// servers to probe and identity expansion can conclude once they're all
@@ -97,6 +120,9 @@ public struct AppShellWatchMutationApplier: WatchMutationAuthorizationEnforcing 
         applyTrackerPlayback: @escaping @Sendable (TrackerPlaybackDelivery) async throws -> Void = { _ in
             throw TrackerPlaybackDeliveryError.unsupportedIdentity
         },
+        applyTrackerEdit: @escaping @Sendable (TrackerHistoryEdit) async throws -> Void = { _ in
+            throw TrackerPlaybackDeliveryError.unsupportedIdentity
+        },
         allAccountIDs: @escaping @Sendable () async -> [String] = { [] },
         indexedSeriesSources: @escaping @Sendable (MediaItem) -> [IndexedSource] = { _ in [] },
         indexedSources: @escaping @Sendable ([MediaIdentity], MediaItemKind?, String?, Int?, Set<String>) -> [IndexedSource] = { _, _, _, _, _ in [] },
@@ -115,6 +141,7 @@ public struct AppShellWatchMutationApplier: WatchMutationAuthorizationEnforcing 
         self.applyAniList = applyAniList
         self.applyMAL = applyMAL
         self.applyTrackerPlayback = applyTrackerPlayback
+        self.applyTrackerEdit = applyTrackerEdit
         self.allAccountIDs = allAccountIDs
         self.indexedSeriesSources = indexedSeriesSources
         self.indexedSources = indexedSources
@@ -125,6 +152,15 @@ public struct AppShellWatchMutationApplier: WatchMutationAuthorizationEnforcing 
 
     public func requireServerScope(_ scope: WatchMutationServerScope) async throws {
         try await validateServerScope(scope)
+    }
+
+    public func applyTrackerHistoryEdit(_ edit: TrackerHistoryEdit) async throws {
+        guard await isActive(), let scope = WatchMutationDeliveryAuthorization.current?.serverScope else {
+            throw WatchMutationServerScopeError.unavailable
+        }
+        try await validateServerScope(scope)
+        try await WatchMutationDeliveryAuthorization.check()
+        try await applyTrackerEdit(edit)
     }
 
     public func reportTrackerPlayback(_ delivery: TrackerPlaybackDelivery) async throws {
@@ -213,10 +249,6 @@ public struct AppShellWatchMutationApplier: WatchMutationAuthorizationEnforcing 
         }
         guard await isActive() else { throw AppError.serverUnreachable }
         try await WatchMutationDeliveryAuthorization.check()
-        guard let resumeWriter = provider as? ResumeStateWriting else {
-            FanoutDiagnostics.emit("write.setResume acct=\(target.accountID) item=\(target.itemID) -> provider=\(provider.kind.rawValue) NOT ResumeStateWriting (no write, treated success)")
-            return
-        }
         try await WatchMutationDeliveryAuthorization.checkSourcePrecondition(provider: provider, target: target)
         // Clearing a position and dismissing a title are different acts, and the
         // difference is worth having: a server that can dismiss hides the title
@@ -224,22 +256,16 @@ public struct AppShellWatchMutationApplier: WatchMutationAuthorizationEnforcing 
         // later resumes rather than restarts. Clearing the position as well would
         // throw that away for nothing — the title is already off the row.
         //
-        // So: dismiss where possible and stop there. Only fall back to clearing
-        // when there is no dismissal to be had, either because the provider cannot
-        // express one (Jellyfin, where losing the position IS the mechanism) or
-        // because the server refused it. The endpoint is undocumented on Plex, so a
-        // refusal must degrade to the approximation rather than fail the write and
-        // leave it retrying forever.
+        // A failed dismissal must stay pending: writing zero cannot dismiss an
+        // unstarted episode and destroys a resumed title's saved position.
         if dismiss, let dismisser = provider as? ContinueWatchingRemovable {
-            do {
-                try await dismisser.removeFromContinueWatching(itemID: target.itemID)
-                FanoutDiagnostics.emit("write.removeFromCW acct=\(target.accountID) item=\(target.itemID) -> OK (position kept)")
-                return
-            } catch {
-                guard await isActive() else { throw AppError.serverUnreachable }
-                try await WatchMutationDeliveryAuthorization.check()
-                FanoutDiagnostics.emit("write.removeFromCW acct=\(target.accountID) item=\(target.itemID) -> FAILED, clearing position instead")
-            }
+            try await dismisser.removeFromContinueWatching(itemID: target.itemID)
+            return
+        }
+        guard let resumeWriter = provider as? ResumeStateWriting else {
+            if dismiss { throw AppError.invalidResponse }
+            FanoutDiagnostics.emit("write.setResume acct=\(target.accountID) item=\(target.itemID) -> provider=\(provider.kind.rawValue) NOT ResumeStateWriting (no write, treated success)")
+            return
         }
         try await resumeWriter.setResumePosition(seconds, itemID: target.itemID, capturedAt: capturedAt)
     }

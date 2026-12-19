@@ -595,8 +595,11 @@ extension HomeRowArrangementHostedTests {
             let target = try XCTUnwrap(self.focusableItem(at: point, in: window))
             try await self.focus(target, in: window)
             XCTAssertTrue(UIFocusSystem.focusSystem(for: window)?.focusedItem === target)
+            let focused = try await self.capture(window, name: "Multi-source picker after native focus scroll")
+            let baseline = try XCTUnwrap(focused.first { $0.0.contains("Watchlist") }).1.midY
             #else
             XCTAssertGreaterThan(watchlist.1.height, 0.01)
+            let baseline = watchlist.1.midY
             #endif
             selected.sources = [.init(home: .watchlist)]
             selected.sources.append(.init(home: .continueWatching))
@@ -606,10 +609,12 @@ extension HomeRowArrangementHostedTests {
             ))
             let changed = try await self.capture(window, name: "Multi-source selected feeds")
             XCTAssertTrue(changed.contains { $0.0.localizedCaseInsensitiveContains("Selected") })
-            XCTAssertTrue(changed.contains { $0.0.contains("Weekend picks") })
-            XCTAssertTrue(changed.contains { $0.0.contains("Fixture") })
+            XCTAssertFalse(changed.contains { $0.0.contains("Weekend picks") })
+            let retained = try XCTUnwrap(changed.first { $0.0.contains("Watchlist") })
+            XCTAssertEqual(retained.1.midY, baseline, accuracy: 0.01,
+                           "Selecting sources must not grow the summary and move the choices.")
             #if os(tvOS)
-            XCTAssertNotNil(UIFocusSystem.focusSystem(for: window)?.focusedItem)
+            XCTAssertTrue(UIFocusSystem.focusSystem(for: window)?.focusedItem === target)
             XCTAssertTrue(changed.contains { $0.0 == "Done" })
             #else
             try self.activateEditorSave(in: window)
@@ -626,14 +631,15 @@ extension HomeRowArrangementHostedTests {
         try await withWindow {
             VStack {
                 SettingsSectionGroup {
-                    SettingsCheckableRow(
-                        title: Text("Watchlist"), isChecked: true, flushLeading: false,
-                        size: .contained, usesGroupInsets: true, action: {}
-                    )
+                    Button {} label: {
+                        HomeEditorRowLabel(title: Text("Watchlist"), accessory: nil, selectionNumber: 1)
+                    }
+                    .settingsActionRow()
                 }
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { choiceHeight = $0 }
                 SettingsSectionGroup {
                     Button {} label: { HomeEditorRowLabel(title: Text("Collections")) }
+                        .settingsActionRow()
                 }
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { navigationHeight = $0 }
             }
@@ -641,7 +647,7 @@ extension HomeRowArrangementHostedTests {
             _ = try await self.capture(window, name: "Standard grouped choice height")
             XCTAssertGreaterThan(choiceHeight, 0)
             XCTAssertEqual(choiceHeight, navigationHeight, accuracy: 1,
-                           "Checkable and navigation rows must have the same single-line content height.")
+                           "Numbered and navigation rows must have the same single-line content height.")
         }
     }
 
@@ -1512,6 +1518,28 @@ final class HomeRowArrangementHostedTests: XCTestCase {
             }
         }
         #endif
+    }
+
+    func testHomeRowBrowserKeepsVisibleCardOrderWhenFirstPageArrives() async throws {
+        let alpha = MediaItem(id: "a", title: "Alpha", kind: .movie)
+        let bravo = MediaItem(id: "b", title: "Bravo", kind: .movie)
+        let charlie = MediaItem(id: "c", title: "Charlie", kind: .movie)
+        let gate = HomeBrowsePageGate()
+        defer { gate.finish(.failure(CancellationError())) }
+        let model = HomeRowBrowseModel(title: "Shelf", snapshot: [bravo, alpha],
+                                       loaders: [{ _, _ in try await gate.page() }])
+        try await withWindow {
+            HomeRowBrowseView(model: model, columns: [GridItem(.flexible())]) { item in
+                Text(verbatim: item.title).frame(maxWidth: .infinity, minHeight: 65)
+            }
+        } inspect: { window in
+            let opening = try await self.capture(window, name: "Home row order at entry")
+            XCTAssertGreaterThan(try self.y("Bravo", in: opening), try self.y("Alpha", in: opening))
+            gate.finish(.success(.init(items: [charlie, alpha, bravo], nextOffset: nil)))
+            let loaded = try await self.capture(window, name: "Expanded Home row order")
+            XCTAssertGreaterThan(try self.y("Bravo", in: loaded), try self.y("Alpha", in: loaded))
+            XCTAssertGreaterThan(try self.y("Alpha", in: loaded), try self.y("Charlie", in: loaded))
+        }
     }
 
     func testHomeRowBrowserShowsSourceTitleAndFullFixedShelf() async throws {
@@ -2521,7 +2549,7 @@ final class HomeRowArrangementHostedTests: XCTestCase {
                 let text = lines.map(\.0).joined(separator: " ")
                 XCTAssertFalse(text.contains("Choose content for this row"), text)
                 XCTAssertFalse(text.contains("No titles in this row"), text)
-                XCTAssertGreaterThan(try self.y("Content", in: lines), try self.y("Name", in: lines))
+                XCTAssertGreaterThan(try self.y("Sources", in: lines), try self.y("Name", in: lines))
                 XCTAssertGreaterThan(try self.y("Name", in: lines), try self.y("Layout", in: lines))
                 #if os(tvOS)
                 let name = try XCTUnwrap(lines.first { $0.0 == "Name" }).1
@@ -2545,12 +2573,12 @@ final class HomeRowArrangementHostedTests: XCTestCase {
                     let frame = field.convert(field.bounds, to: window)
                     XCTAssertEqual(frame.midY, (1 - name.midY) * window.bounds.height, accuracy: 5,
                                    "The name label and input must share one line.")
-                    let contentToName = try (self.y("Content", in: lines) - self.y("Name", in: lines))
+                    let contentToName = try (self.y("Sources", in: lines) - self.y("Name", in: lines))
                         * window.bounds.height
                     let nameToSort = try (self.y("Name", in: lines) - self.y("Sort", in: lines))
                         * window.bounds.height
                     XCTAssertEqual(contentToName, nameToSort, accuracy: 3,
-                                   "Content, Name, and Sort must have matching single-line row heights.")
+                                   "Sources, Name, and Sort must have matching single-line row heights.")
                 }
                 #endif
                 XCTAssertTrue(visibility.visibility.collectionSections.isEmpty)
@@ -2677,6 +2705,30 @@ final class HomeRowArrangementHostedTests: XCTestCase {
         }
     }
 
+    #if os(iOS)
+    func testLongListNameStartsBelowSourcesOnTheSameLeadingEdge() async throws {
+        let suite = "ListSourceLabel.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let visibility = HomeLibraryVisibilityModel(store: HomeLibraryVisibilityStore(defaults: defaults))
+        let source = HomeContentSource(mdbList: .init(id: 14, title: "Top Watched Movies of The Week / >60"))
+        try await withWindow(size: CGSize(width: 390, height: 844)) {
+            NavigationStack {
+                CollectionSectionCreationView(
+                    inventory: HomeSectionCatalogModel(), visibility: visibility,
+                    libraries: [], accounts: [], source: source
+                )
+            }
+        } inspect: { window in
+            let lines = try await self.capture(window, name: "Long MDBList source", scale: 2)
+            let label = try XCTUnwrap(lines.first { $0.0 == "Sources" }).1
+            let subtitle = try XCTUnwrap(lines.first { $0.0.contains("Top Watched") }).1
+            XCTAssertGreaterThan(label.minY, subtitle.maxY)
+            XCTAssertEqual(label.minX * 390, subtitle.minX * 390, accuracy: 3)
+        }
+    }
+    #endif
+
     func testCollectionEditorPreviewsActualTitlesBelowSettingsMenus() async throws {
         #if os(tvOS)
         let hero = HeroSettingsModel(store: InMemoryHeroSettingsStore())
@@ -2732,7 +2784,7 @@ final class HomeRowArrangementHostedTests: XCTestCase {
                 XCTAssertTrue(text.contains("Weekend picks"), text)
                 XCTAssertTrue(text.contains(String(localized: style.title)), text)
                 let layoutY = try self.y("Layout", in: lines)
-                XCTAssertGreaterThan(try self.y("Content", in: lines), try self.y("Name", in: lines))
+                XCTAssertGreaterThan(try self.y("Sources", in: lines), try self.y("Name", in: lines))
                 XCTAssertGreaterThan(try self.y("Name", in: lines), layoutY)
                 if style == .landscape {
                     // The Logo row's compact value is routinely dropped by Vision
@@ -3180,8 +3232,9 @@ final class HomeRowArrangementHostedTests: XCTestCase {
             let lines = try await self.capture(window, name: "Create or add a Home section")
             let text = lines.map(\.0).joined(separator: " ")
             XCTAssertFalse(text.contains("Start with a library collection"), text)
-            XCTAssertGreaterThan(try self.y("Custom row", in: lines), try self.y("Available rows", in: lines))
-            XCTAssertGreaterThan(try self.y("Available rows", in: lines), try self.y("Recently Added", in: lines))
+            XCTAssertGreaterThan(try self.y("Custom row", in: lines), try self.y("Existing row", in: lines))
+            XCTAssertFalse(text.contains("Available rows"), text)
+            XCTAssertTrue(text.contains("Recently Added"), text)
             XCTAssertFalse(text.contains("Choose the titles"), text)
             XCTAssertTrue(visibility.visibility.collectionSections.isEmpty)
         }
@@ -3205,6 +3258,7 @@ final class HomeRowArrangementHostedTests: XCTestCase {
             let text = lines.map(\.0).joined(separator: " ")
             XCTAssertTrue(text.contains("Custom row"), text)
             XCTAssertFalse(text.contains("Upcoming row"), text)
+            XCTAssertFalse(text.contains("Existing row"), text)
             XCTAssertFalse(text.contains("Available rows"), text)
             XCTAssertTrue(text.contains("Next Up is included in Continue Watching."), text)
         }
@@ -4133,14 +4187,15 @@ final class HomeRowArrangementHostedTests: XCTestCase {
         }
     }
 
-    func testReleaseFooterMirrorsThePictureRatherThanJustDarkeningIt() async throws {
+    func testReleaseFooterMatchesContinueWatchingMirrorLineWithOrWithoutReducedTransparency() async throws {
+        let cardSize = CGSize(width: 240, height: 180)
         let url = try XCTUnwrap(URL(string: "https://release-preview.invalid/\(UUID()).png"))
         let cache = try XCTUnwrap(ArtworkSession.shared.configuration.urlCache)
         let art = UIGraphicsImageRenderer(size: CGSize(width: 480, height: 360)).image { ctx in
             UIColor.blue.setFill()
             ctx.fill(CGRect(x: 0, y: 0, width: 480, height: 360))
             UIColor.red.setFill()
-            ctx.fill(CGRect(x: 0, y: 202, width: 480, height: 32))
+            ctx.fill(CGRect(x: 0, y: 300, width: 480, height: 16))
         }
         try seedArtwork(art, at: url, in: cache)
         defer { cache.removeCachedResponse(for: URLRequest(url: url)) }
@@ -4148,10 +4203,9 @@ final class HomeRowArrangementHostedTests: XCTestCase {
                              backdropURL: url, allowsTitleBasedMetadataMatching: false)
         let release = UpcomingRelease(id: "reflection", titleKey: "A", item: item, date: .now,
                                       datePrecision: .dateOnly, kind: .digital, interests: [.watchlist])
-        var softenedPeaks: [Int] = []
         for reduced in [false, true] {
-            try await withWindow {
-                FeaturedCardArtwork(item: item, size: CGSize(width: 240, height: 180), release: release) { EmptyView() }
+            try await withWindow(size: cardSize) {
+                FeaturedCardArtwork(item: item, size: cardSize, release: release) { EmptyView() }
                     .environment(\.plozzReduceTransparency, reduced)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .ignoresSafeArea()
@@ -4164,28 +4218,190 @@ final class HomeRowArrangementHostedTests: XCTestCase {
                     let pixels = try self.rgba(bitmap)
                     let x = bitmap.width / 2
                     var peak = 0
+                    var stripeRows = IndexSet()
                     redPeaks = []
                     for y in 0..<bitmap.height {
                         let offset = (y * bitmap.width + x) * 4
                         let red = Int(pixels[offset]), blue = Int(pixels[offset + 2])
                         if red > 20, red * 4 > blue {
+                            stripeRows.insert(y)
                             peak = max(peak, red)
                         } else if peak > 0 {
                             redPeaks.append(peak)
                             peak = 0
                         }
                     }
+                    if redPeaks.count == 2, let first = stripeRows.first, let last = stripeRows.last {
+                        let mirrorY = CGFloat(first + last) / (2 * image.scale)
+                        XCTAssertEqual(mirrorY, cardSize.height * ContinueWatchingCardShape.mirrorLine, accuracy: 2,
+                                       "The midpoint between stripes must match the Continue Watching mirror line.")
+                    }
                 } while redPeaks.isEmpty && ContinuousClock.now < deadline
                 XCTAssertEqual(redPeaks.count, 2, "The source stripe and its reflection must both be visible.")
-                if !reduced {
-                    softenedPeaks = redPeaks
-                } else if redPeaks.count == 2, softenedPeaks.count == 2 {
-                    XCTAssertEqual(redPeaks[0], softenedPeaks[0], accuracy: 2, "The source picture stays sharp.")
-                    XCTAssertGreaterThan(redPeaks[1], softenedPeaks[1], "Reduce Transparency removes the progressive blur.")
+            }
+        }
+    }
+
+    #if os(iOS)
+    func testUpcomingKeepsScrolledReleaseThroughInsertionsAndRowRecreation() async throws {
+        struct LiveRail: View {
+            let feed: UpcomingFeedModel
+            let report: (String?) -> Void
+            @State private var positions: [HomeRowID: UpcomingRelease.ID] = [:]
+            var body: some View {
+                let releases = feed.homeReleases().upcoming
+                if !releases.isEmpty {
+                    let choice = HomeRowChoice(id: .global(.upcoming), title: "Upcoming", isProviderDefault: true)
+                    PlozziOSHomeRowSlot(presentation: .init(choice: choice, source: .releases(releases)),
+                                        captions: .default, continueWatchingLayout: .landscape, continueWatchingUsesSeriesArtwork: true) {
+                        UpcomingHomeRow(releases: releases, onSeeAll: {})
+                            .modifier(PlozziOSHomeReleasePosition(releases: releases, leadingID: $positions[choice.id]))
+                    }
+                    .onChange(of: positions, initial: true) { _, value in report(value[choice.id]) }
+                }
+            }
+        }
+        let feed = UpcomingFeedModel()
+        let start = Date().addingTimeInterval(86_400)
+        func releases(_ indices: Range<Int>) -> [UpcomingRelease] {
+            indices.map { index in
+                let id = "release-\(index)"
+                let item = MediaItem(id: id, title: id, kind: .movie, allowsTitleBasedMetadataMatching: false)
+                return .init(id: id, titleKey: id, item: item, date: start.addingTimeInterval(Double(index) * 86_400),
+                             datePrecision: .dateOnly, kind: .digital, interests: [.watchlist])
+            }
+        }
+        let initial = releases(3..<18), complete = releases(0..<18)
+        var leadingID: String?
+        await feed.refresh(scope: "viewer", namespace: nil, isCurrent: { true }) { .init(releases: initial) }
+        try await withWindow(size: CGSize(width: 390, height: 600)) {
+            ScrollView { LiveRail(feed: feed) { leadingID = $0 } }
+                .environment(\.horizontalSizeClass, .compact)
+                .environment(\.plozziOSHomeViewportWidth, 390)
+                .environment(\.plozzMetrics, .touch(density: .standard))
+                .environment(\.plozzCardStyle, .borderless)
+        } inspect: { window in
+            func horizontal(_ view: UIView) -> UIScrollView? {
+                if let scroll = view as? UIScrollView, scroll.contentSize.width > scroll.bounds.width + 500 { return scroll }
+                return view.subviews.lazy.compactMap(horizontal).first
+            }
+            _ = try await self.snapshot(window, name: "Upcoming before swipe")
+            let rail = try XCTUnwrap(horizontal(window))
+            let geometry = FeaturedCardLayout.releaseRail(
+                viewportWidth: 390, leadingInset: PlozziOSMediaRailLayout.pageInset(for: .compact),
+                metrics: .touch(density: .standard), cardStyle: .borderless, isPhone: true
+            )
+            let pitch = geometry.size.width + geometry.spacing
+            let before = 5 * pitch - rail.adjustedContentInset.left
+            let width = rail.contentSize.width
+            rail.setContentOffset(.init(x: before, y: rail.contentOffset.y), animated: true)
+            _ = try await self.snapshot(window, name: "Upcoming scrolled")
+            XCTAssertEqual(rail.contentOffset.x, before, accuracy: 1)
+            XCTAssertEqual(leadingID, "release-8")
+            await feed.refresh(scope: "viewer", namespace: nil, force: true, isCurrent: { true }) { .init(releases: complete) }
+            _ = try await self.snapshot(window, name: "Upcoming after earlier releases arrive")
+            let updated = try XCTUnwrap(horizontal(window))
+            XCTAssertIdentical(rail, updated)
+            XCTAssertEqual(leadingID, "release-8")
+            XCTAssertEqual(updated.contentSize.width - width, 3 * pitch, accuracy: pitch / 4)
+            XCTAssertEqual(updated.contentOffset.x, before + 3 * pitch, accuracy: pitch / 4,
+                           "Inserting three earlier cards should keep the same leading title.")
+
+            let (resume, gate) = AsyncStream<Void>.makeStream()
+            let entered = self.expectation(description: "Same viewer reconnecting")
+            let reconnect = Task {
+                await feed.refresh(scope: "viewer-reconnected", namespace: nil, isCurrent: { true }) {
+                    entered.fulfill()
+                    for await _ in resume { }
+                    return .init(releases: complete)
+                }
+            }
+            defer { gate.finish(); reconnect.cancel() }
+            await self.fulfillment(of: [entered], timeout: 5)
+            _ = try await self.snapshot(window, name: "Upcoming awaiting reconnect")
+            XCTAssertNil(horizontal(window))
+            gate.finish()
+            await reconnect.value
+            _ = try await self.snapshot(window, name: "Upcoming restored")
+            let restored = try XCTUnwrap(horizontal(window))
+            XCTAssertNotIdentical(updated, restored)
+            XCTAssertEqual(restored.contentOffset.x, before + 3 * pitch, accuracy: pitch / 4,
+                           "Recreating the row for this viewer should restore the leading release.")
+
+            await feed.refresh(scope: "viewer-reconnected", namespace: nil, force: true, isCurrent: { true }) { .init() }
+            _ = try await self.snapshot(window, name: "Upcoming removed")
+            XCTAssertNil(horizontal(window))
+            let remaining = Array(complete.dropFirst(9))
+            await feed.refresh(scope: "viewer-reconnected", namespace: nil, force: true, isCurrent: { true }) {
+                .init(releases: remaining)
+            }
+            _ = try await self.snapshot(window, name: "Upcoming without the saved release")
+            let replacement = try XCTUnwrap(horizontal(window))
+            XCTAssertEqual(replacement.contentOffset.x, -replacement.adjustedContentInset.left, accuracy: 1)
+            XCTAssertEqual(leadingID, remaining.first?.id)
+        }
+    }
+
+    func testUpcomingSofteningIsConcentratedAtTheFootOfTheReflection() async throws {
+        let url = try XCTUnwrap(URL(string: "https://release-preview.invalid/\(UUID()).png"))
+        let cache = try XCTUnwrap(ArtworkSession.shared.configuration.urlCache)
+        let size = CGSize(width: 240, height: 180)
+        let art = UIGraphicsImageRenderer(size: size).image { context in
+            UIColor.black.setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+            UIColor.white.setFill()
+            for x in stride(from: 0, to: 240, by: 4) {
+                context.fill(CGRect(x: x, y: 0, width: 2, height: 180))
+            }
+            UIColor.red.setFill()
+            context.fill(CGRect(x: 70, y: 155, width: 18, height: 3))
+        }
+        try seedArtwork(art, at: url, in: cache)
+        defer { cache.removeCachedResponse(for: URLRequest(url: url)) }
+        let item = MediaItem(id: "bars", title: "I", kind: .movie, backdropURL: url, allowsTitleBasedMetadataMatching: false)
+        let release = UpcomingRelease(id: "bars", titleKey: "I", item: item, date: .now,
+                                      datePrecision: .dateOnly, kind: .digital, interests: [.watchlist])
+        let decoded = await ArtworkImageCache.shared.image(for: .remote(url), variant: .posterCard)
+        XCTAssertNotNil(decoded)
+        let seam = 159
+        var sharp = [Int]()
+        for reduced in [true, false] {
+            try await withWindow(size: size) {
+                FeaturedCardArtwork(item: item, size: size, release: release) { EmptyView() }
+                    .environment(\.plozzReduceTransparency, reduced)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .ignoresSafeArea()
+            } inspect: { window in
+                let image = try await self.snapshot(window, name: "Upcoming reflection, reduced \(reduced)", scale: 2)
+                let bitmap = try XCTUnwrap(image.cgImage)
+                let pixels = try self.rgba(bitmap)
+                let contrast = (0..<180).map { row in
+                    let samples = (210..<275).map { Int(pixels[(row * 2 * bitmap.width + $0) * 4]) }
+                    return (samples.max() ?? 0) - (samples.min() ?? 0)
+                }
+                if reduced {
+                    sharp = contrast
+                    XCTAssertGreaterThan(sharp[4], 250, "The original scrim leaves the top of the artwork undimmed.")
+                    let marker = (100..<180).filter { row in
+                        let index = (row * 2 * bitmap.width + 156) * 4
+                        return Int(pixels[index]) - Int(pixels[index + 1]) > 25
+                    }
+                    let first = try XCTUnwrap(marker.first), last = try XCTUnwrap(marker.last)
+                    XCTAssertGreaterThan(last - first, 6)
+                    XCTAssertEqual(Double(first + last) / 2, Double(seam), accuracy: 2)
+                } else {
+                    for y in [seam - 4, seam + 1, (seam + 180) / 2] {
+                        XCTAssertEqual(contrast[y], sharp[y], accuracy: 3)
+                    }
+                    let foot = 178
+                    XCTAssertGreaterThan(sharp[foot], 30, "The reference artwork must be visible.")
+                    XCTAssertLessThan(contrast[foot], sharp[foot] * 3 / 4)
+                    XCTAssertGreaterThan(contrast[foot], 0, "Some detail should survive at the foot.")
                 }
             }
         }
     }
+    #endif
 
     func testUpcomingLayoutChangesRenderedRailWithoutLosingReleaseContent() async throws {
         let movie = MediaItem(id: "release", title: "Orbit", kind: .movie,
@@ -4630,8 +4846,7 @@ final class HomeRowArrangementHostedTests: XCTestCase {
             #endif
             let controls = ["Playback details", "Labels", "Include Next Up", actionTitle]
             let detailsY = try self.y("Playback details", in: lines)
-            XCTAssertLessThan(try self.y("Appearance also applies", in: lines), try self.y("Labels", in: lines))
-            XCTAssertGreaterThan(try self.y("Appearance also applies", in: lines), try self.y("Include Next Up", in: lines))
+            XCTAssertFalse(lines.contains { $0.0.contains("All libraries") || $0.0.contains("Appearance also applies") })
             for artwork in ["Artwork + logo", "Thumbnail", "Poster"] {
                 XCTAssertGreaterThan(try self.y(artwork, in: lines), detailsY,
                                      "All three artwork choices belong above the settings groups.")
@@ -5151,25 +5366,39 @@ final class HomeRowArrangementHostedTests: XCTestCase {
                 HomeSectionsSettingsView(libraries: libraries, accounts: accounts, visibility: visibility)
             }
             #else
-            HomeSectionsSettingsView(libraries: libraries, accounts: accounts, visibility: visibility)
-            .frame(width: 1050)
+            HomeRowsSettingsView(libraries: libraries, accounts: accounts, visibility: visibility)
+                .frame(width: SettingsFormMetrics.pageWidth)
             #endif
         } inspect: { window in
             let controls = try await self.capture(window, name: "Home arranger controls")
             XCTAssertFalse(controls.contains { $0.0.contains("Merge Next Up rows") })
+            XCTAssertGreaterThan(try self.y("Add row", in: controls), try self.y("Shuffle rows", in: controls))
+            #if os(tvOS)
+            XCTAssertTrue(controls.contains { $0.0.contains("Customize Home") }, controls.map(\.0).joined(separator: " "))
+            XCTAssertGreaterThan(try self.y("Shuffle rows", in: controls), try self.y("Alpha", in: controls))
+            #else
             XCTAssertTrue(controls.contains { $0.0.contains("Home rows") }, controls.map(\.0).joined(separator: " "))
             XCTAssertFalse(controls.contains { $0.0.contains("Hero") })
             try self.scrollToBottom(window)
+            #endif
             let before = try await self.capture(window, name: "Home arranger original order")
             XCTAssertFalse(before.contains { $0.0.contains("Include Next Up") })
             XCTAssertFalse(before.contains { $0.0.contains("Home layout") })
             XCTAssertGreaterThan(try self.y("Alpha", in: before), try self.y("Beta", in: before))
             XCTAssertTrue(before.contains { $0.0.contains("All libraries") })
             visibility.applyRows(.init(enabled: Array(ids.reversed()), disabled: hidden), choices: choices)
+            #if os(iOS)
             try self.scrollToBottom(window)
+            #endif
             let after = try await self.capture(window, name: "Home arranger reversed order")
             XCTAssertGreaterThan(try self.y("Beta", in: after), try self.y("Alpha", in: after))
             XCTAssertEqual(store.load().rowSections(choices: choices).enabled, Array(ids.reversed()))
+            #if os(tvOS)
+            try self.scrollToBottom(window)
+            let settings = try await self.capture(window, name: "Home settings below the current rows")
+            XCTAssertGreaterThan(try self.y("Hero", in: settings), try self.y("Row style", in: settings))
+            XCTAssertGreaterThan(try self.y("Card labels", in: settings), try self.y("Filtering", in: settings))
+            #endif
         }
     }
 
@@ -5231,7 +5460,7 @@ final class HomeRowArrangementHostedTests: XCTestCase {
                         .filter { $0.isLetter || $0.isWhitespace }
                         .split(whereSeparator: \.isWhitespace).filter { $0.count > 1 }
                         .joined(separator: " ").lowercased()
-                    XCTAssertTrue(text.contains("Preset"), text)
+                    XCTAssertTrue(text.localizedCaseInsensitiveContains("preset"), text)
                     XCTAssertTrue(readable.contains(title.lowercased()), text)
                     XCTAssertEqual(visibility.visibility.rowCustomization?.defaults, preset)
                 }

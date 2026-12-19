@@ -363,15 +363,35 @@ final class LiveTVGuideRowLayoutTests: XCTestCase {
         XCTAssertLessThanOrEqual(size.width, 500.5)
     }
 
-    func testTVPreviewRemainsVisibleBehindTheUpperGuide() {
-        let layout = PrototypePreviewLayout(size: CGSize(width: 1_920, height: 1_080))
-        let guideTop = layout.contentFrame.minY + layout.heroHeight + PrototypeLayout.sectionGap * 2
-            + PrototypeLayout.controlHeight + PrototypeLayout.controlInset * 2
-        XCTAssertGreaterThan(
-            layout.bounds.minY + layout.fadeEnd,
-            guideTop + PrototypeLayout.rowHeight * 2
-        )
+    #if os(tvOS)
+    func testTVPreviewFitsTheTrailingHeaderWithoutMovingTheGuide() {
+        let size = CGSize(width: 1920, height: 1080)
+        let empty = PrototypePreviewLayout(size: size)
+        let playing = PrototypePreviewLayout(size: size, showsVideoPreview: true)
+        XCTAssertEqual(empty.contentFrame, playing.contentFrame)
+        XCTAssertEqual(empty.heroHeight, playing.heroHeight)
+        XCTAssertEqual(playing.guideMediaFrame.maxX, playing.contentFrame.maxX)
+        XCTAssertEqual(playing.guideMediaFrame.minY, playing.contentFrame.minY)
+        XCTAssertLessThanOrEqual(playing.guideMediaFrame.maxY, playing.contentFrame.minY + playing.heroHeight)
+        for nav in [EdgeInsets(), EdgeInsets(top: 124, leading: 68, bottom: 0, trailing: 68)] {
+            let layout = PrototypePreviewLayout(size: size, nativeNavigation: true, topNavigationInsets: nav)
+            let screen = CGRect(origin: CGPoint(x: -40, y: -70), size: size)
+            let margin = layout.bounds.maxX - layout.contentFrame.maxX
+            for ratio: CGFloat? in [nil, 16 / 9, 4 / 3, 2.39, 9 / 16] {
+                for height: CGFloat? in [nil, layout.heroHeight + 52] {
+                    let corner = layout.cornerPreviewFrame(in: screen, aspectRatio: ratio, headerHeight: height)
+                    let guideTop = layout.contentFrame.minY + (height ?? layout.heroHeight) + layout.sectionGap
+                    let expectedHeight = min(guideTop - screen.minY - 2 * margin, layout.cornerWidthLimit / (ratio ?? 16 / 9))
+                    XCTAssertEqual(corner.width / corner.height, ratio ?? 16 / 9, accuracy: 0.001)
+                    XCTAssertEqual(corner.height, expectedHeight, accuracy: 0.5)
+                    XCTAssertEqual(screen.maxX - corner.maxX, margin, accuracy: 0.5)
+                    XCTAssertEqual(corner.minY - screen.minY, guideTop - corner.maxY, accuracy: 0.5)
+                    XCTAssertGreaterThanOrEqual(corner.minY - screen.minY, margin - 0.5)
+                }
+            }
+        }
     }
+    #endif
 
     func testGuideSurfaceNeverDisappearsBehindTheTimeHeader() throws {
         let samples = try alphaSamples(
@@ -768,7 +788,7 @@ final class LiveTVGuideRowLayoutTests: XCTestCase {
         #endif
     }
 
-    func testNativeNavigationAddsSixteenPointsAboveBrowsingWithoutMovingVideo() {
+    func testNativeSidebarClearsTheCollapsedTabEvenWithoutHostSafeInsets() {
         for safeTop: CGFloat in [0, 60, 120] {
             let insets = EdgeInsets(top: safeTop, leading: 80, bottom: 60, trailing: 80)
             let plain = PrototypePreviewLayout(size: CGSize(width: 1_760, height: 900), safeAreaInsets: insets)
@@ -776,8 +796,8 @@ final class LiveTVGuideRowLayoutTests: XCTestCase {
                 size: CGSize(width: 1_760, height: 900), safeAreaInsets: insets, nativeNavigation: true
             )
             #if os(tvOS)
-            XCTAssertEqual(native.contentFrame.minY - plain.contentFrame.minY, 16)
-            XCTAssertEqual(plain.contentFrame.height - native.contentFrame.height, 16)
+            XCTAssertGreaterThanOrEqual(native.contentFrame.minY - native.bounds.minY, 136)
+            XCTAssertGreaterThan(native.contentFrame.minY, plain.contentFrame.minY)
             #else
             XCTAssertEqual(native.contentFrame, plain.contentFrame)
             #endif

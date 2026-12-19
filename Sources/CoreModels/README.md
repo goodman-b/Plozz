@@ -146,6 +146,17 @@ checks, not an atomic transaction with either remote service.
   temporary-cache usage and the engine's effective playback-safe budget.
 - `PlaybackSettings.identifySongs` (#351) is a profile preference, on by
   default; payloads written before it existed decode as on.
+- `PlaybackSettings.cinemaPreviews` travels in the same profile playback
+  payload, including transfer and sync. Profiles without a cinema preference
+  default to Server for movies with zero Plex trailers. Saved choices, including
+  Off, take precedence. Unrecognized settings disable previews without resetting
+  other playback choices.
+  `CinemaPreviewSettings` bounds the count on decode, edits and source changes:
+  1–5 for Automatic and Plozz, 0–5 for Plex in Server (zero requests the
+  pre-roll only). Switching from zero to library picks starts at two.
+  Jellyfin and Emby determine their own count. The profile's
+  `LibraryContentLayout` uses `AggregatedLibrary.key` for Plozz trailer picks,
+  independently of the order and visibility of shortcuts in navigation.
 - `LosslessAudioSettingsStore` defaults on and remains device-local across
   profile changes and transfers. The audio bridge reads it for each new load;
   missing source-channel metadata does not downgrade the chosen output mode.
@@ -176,6 +187,11 @@ checks, not an atomic transaction with either remote service.
   The existing text snapshot API remains capped at 64 KiB. These local cache
   files are not added to automatic uploads or the structured manual export.
 - Shared decode/encode helpers: `JSONDecoder.plozz`, `JSONEncoder.plozz`.
+- `HTMLText` strips biography markup and decodes supported entities once;
+  an escaped ampersand cannot start another decoding pass.
+- `overviewMarkdown` renders paired `<i>` and `<em>` in provider synopses as
+  emphasis while preserving Markdown links. `overviewWithoutLinks` retains
+  emphasis on TV without adding interactive links.
 - `SearchDiagnosticJournal` retains consent-scoped per-source search outcomes and
   typed request/page evidence for manual reports, separately from general
   performance timings. It holds no query or account content and clears on opt-out;
@@ -304,8 +320,8 @@ is evaluated as HDR10 under the adapter's base-layer policy; other Dolby Vision
 base layers require explicit compatibility metadata. No extra points promise
 FEL reconstruction, height-channel conversion or lossless passthrough.
 This is a metadata estimate, not a playback/performance or display-format test.
-Remembered/explicit choices, source locality/provider precedence, displayed
-file-size ordering and provider negotiation remain independent and unchanged.
+Remembered/explicit choices, source locality/provider precedence, provider
+version order and playback negotiation are independent of this recommendation.
 
 Technical badges use the same stream classifier for detail heroes, version
 pickers, and cached share facts. Confirmed Dolby Vision compatibility is one
@@ -394,6 +410,21 @@ Next Up rows and their saved positions. Remove means hidden, not deleted;
 re-adding appends the section and retains its other settings. No-op actions
 do not turn a preset into a custom arrangement. Writes use the existing
 profile-scoped store and never mutate whole-library availability.
+
+**Shuffle daily** is off by default. The Home load captures a local calendar
+day, not a timer or a saved permutation. Only presentation shuffles the enabled
+rows, leaving pinned IDs in their manual or preset slots. The editor still
+reads and writes the unshuffled order. Continue Watching, Watchlist and Upcoming
+start pinned unless the profile already has a saved pin selection. An empty
+selection is explicit too. Pins and the shuffle preference travel with the
+profile, independently of preset selection.
+
+Custom rows combine their sources by default. With daily rotation enabled,
+`CollectionSection.presented` cycles through eligible sources in selection
+order, using the same day for preview, loading, diagnostics and browsing.
+The active source supplies the default heading. An explicit name overrides
+it; the editor and profile retain the complete source list. A new Home load
+can advance the day; opening the editor and paging do not advance it.
 
 Next Up merges into Continue Watching by default for every preset and for stored
 settings without a merge preference. An explicit opt-out remains profile-scoped

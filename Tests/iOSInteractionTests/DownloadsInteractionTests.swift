@@ -179,10 +179,10 @@ final class DownloadsInteractionTests: XCTestCase {
         attachment.lifetime = .keepAlways
         add(attachment)
         details.tap()
-        let report = app.staticTexts["playback-diagnostic-report"]
-        XCTAssertTrue(report.waitForExistence(timeout: 5))
-        XCTAssertTrue(report.label.contains("reason=accessDenied"))
-        XCTAssertTrue(report.label.contains("http_status=403"))
+        let message = app.staticTexts["diagnostic-error-message"]
+        XCTAssertTrue(message.waitForExistence(timeout: 5))
+        XCTAssertEqual(message.label, "Seerr denied access to the episode list. Check the Seerr connection in Settings.")
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'http_status='")).firstMatch.exists)
     }
 
     private func assertNoSeasonRequestControl(file: StaticString = #filePath, line: UInt = #line) {
@@ -237,17 +237,38 @@ final class DownloadsInteractionTests: XCTestCase {
 
     func testCompletedEpisodeTransferLeavesOtherSeasonsRequestable() {
         app.terminate()
-        app.launchArguments += ["--season-actions", "--completed-season-transfer"]
+        app.launchArguments += ["--season-actions", "--completed-season-transfer", "--push-season-detail"]
         app.launch()
+        let open = app.buttons["Open series"]
+        XCTAssertTrue(open.waitForExistence(timeout: 5))
+        open.tap()
         let requests = app.navigationBars.buttons["detail-season-requests"]
         XCTAssertTrue(requests.waitForExistence(timeout: 10))
         XCTAssertEqual(requests.value as? String, "Request Seasons")
+        XCTAssertFalse(app.navigationBars.buttons["Downloads"].frame.intersects(requests.frame))
         XCTAssertTrue(app.buttons["detail-hero-play"].exists)
         requests.tap()
         let missingSeason = app.collectionViews.buttons.matching(NSPredicate(
             format: "label BEGINSWITH %@", "Request Season 1"
         )).firstMatch
         XCTAssertTrue(missingSeason.waitForExistence(timeout: 5), app.debugDescription)
+    }
+
+    func testDeletedSeasonCanBeRequestedAgainFromSeriesDetail() {
+        app.terminate()
+        app.launchArguments += ["--season-actions", "--deleted-season"]
+        app.launch()
+        let requests = app.buttons["detail-season-requests"]
+        XCTAssertTrue(requests.waitForExistence(timeout: 10))
+        requests.tap()
+        let request = app.collectionViews.buttons["Request Season 12"]
+        XCTAssertTrue(request.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertFalse(app.collectionViews.buttons["Request Season 2"].exists)
+        request.tap()
+        XCTAssertTrue(request.waitForNonExistence(timeout: 5))
+        let processing = app.collectionViews.descendants(matching: .any)
+            .matching(NSPredicate(format: "label CONTAINS %@", "Processing")).firstMatch
+        XCTAssertTrue(processing.waitForExistence(timeout: 10), app.debugDescription)
     }
 
     func testApprovedFutureSeasonShowsReleaseWaitAndPremiereInRequests() {
@@ -346,6 +367,34 @@ final class DownloadsInteractionTests: XCTestCase {
         XCTAssertTrue(app.buttons["Retry"].waitForExistence(timeout: 8), app.debugDescription)
         XCTAssertTrue(app.staticTexts["Unable to load episodes"].exists)
         XCTAssertFalse(app.staticTexts["No Downloads Available"].exists)
+    }
+
+    func testFirstMovieRequestDismissesOutsideAndCanChooseADefault() {
+        app.terminate()
+        app.launchArguments += ["--season-actions", "--unowned-movie", "--request-preferences"]
+        app.launch()
+        let request = app.buttons["Request Movie"]
+        XCTAssertTrue(request.waitForExistence(timeout: 10))
+        request.tap()
+        let choose = app.buttons["Choose a default"]
+        XCTAssertTrue(choose.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(app.staticTexts["How should the server and quality be selected for movies?"].exists)
+        XCTAssertFalse(app.buttons["Cancel"].exists)
+        let introduction = XCTAttachment(screenshot: app.screenshot())
+        introduction.name = "First movie request"
+        introduction.lifetime = .keepAlways
+        add(introduction)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.12)).tap()
+        XCTAssertTrue(choose.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(request.wait(for: \.isEnabled, toEqual: true, timeout: 5))
+        request.tap()
+        XCTAssertTrue(choose.waitForExistence(timeout: 5))
+        choose.tap()
+        XCTAssertTrue(app.staticTexts["Default server"].waitForExistence(timeout: 5))
+        app.buttons["Main"].tap()
+        XCTAssertTrue(app.staticTexts["Default quality"].waitForExistence(timeout: 5))
+        app.buttons["1080p"].tap()
+        XCTAssertTrue(app.buttons["Requested"].waitForExistence(timeout: 5), app.debugDescription)
     }
 
     func testMovieHeroRequestsDirectlyAndKeepsDownloadsSeparate() {
@@ -499,6 +548,19 @@ final class DownloadsInteractionTests: XCTestCase {
         XCTAssertTrue(app.descendants(matching: .any).matching(
             NSPredicate(format: "label CONTAINS %@", "Title 61")
         ).firstMatch.waitForExistence(timeout: 10))
+    }
+
+    func testVisibleEndOfVerifiedPreviewStillPaginatesAfterPageOneCommits() {
+        app.terminate()
+        app.launchArguments = ["--discover-fixture", "--partial-owned-discover"]
+        app.launch()
+        func card(_ number: Int) -> XCUIElement {
+            app.staticTexts["trending \(number)"].firstMatch
+        }
+        XCTAssertTrue(card(1).wait(for: \.isHittable, toEqual: true, timeout: 10))
+        XCTAssertFalse(card(21).exists)
+        app.buttons["finish-first-page"].tap()
+        XCTAssertTrue(card(21).wait(for: \.isHittable, toEqual: true, timeout: 10))
     }
 
     func testDownloadsHeadingRemainsVisibleWithoutLibraryContent() {

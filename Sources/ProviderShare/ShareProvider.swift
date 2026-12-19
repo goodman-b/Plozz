@@ -18,9 +18,10 @@ import os
 /// watch-state stamping/writes through `ShareWatchStateService`, and playback
 /// file access (locator, sidecar subtitles, stream probe) through
 /// `SharePlaybackSourceService`. It keeps only browse/playback orchestration.
-public struct ShareProvider: MediaLibraryQueryProviding, MediaFileBrowsing, ExternalPlaybackProviding, MediaLinkFileProviding, HomeLatestSnapshotProviding, HomeRowInventoryProviding {
+public struct ShareProvider: MediaLibraryQueryProviding, LibraryStudioProviding, MediaFileBrowsing, ExternalPlaybackProviding, MediaLinkFileProviding, HomeLatestSnapshotProviding, HomeRowInventoryProviding {
     public let kind: ProviderKind = .mediaShare
     public let session: UserSession
+    public let trackerWatchHistory: TrackerWatchHistory?
     public let localMediaContext: LocalMediaContext
 
     private let store: ShareLibraryStore
@@ -74,6 +75,7 @@ public struct ShareProvider: MediaLibraryQueryProviding, MediaFileBrowsing, Exte
     public init(
         session: UserSession,
         localMediaContext: LocalMediaContext,
+        trackerWatchHistory: TrackerWatchHistory? = nil,
         credentialRevision: CredentialRevision,
         sessionFactory: @escaping ShareTransportSessionFactory,
         catalogCoordinator: any ShareCatalogCoordinating,
@@ -83,6 +85,7 @@ public struct ShareProvider: MediaLibraryQueryProviding, MediaFileBrowsing, Exte
         self.init(
             session: session,
             localMediaContext: localMediaContext,
+            trackerWatchHistory: trackerWatchHistory,
             durableLocalStateStore: durableLocalStateStore,
             credentialRevision: credentialRevision,
             sessionFactory: sessionFactory,
@@ -95,6 +98,7 @@ public struct ShareProvider: MediaLibraryQueryProviding, MediaFileBrowsing, Exte
     init(
         session: UserSession,
         localMediaContext: LocalMediaContext? = nil,
+        trackerWatchHistory: TrackerWatchHistory? = nil,
         durableLocalStateStore: DurableLocalStateStore? = nil,
         credentialRevision: CredentialRevision = CredentialRevision(
             rawValue: UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
@@ -107,6 +111,7 @@ public struct ShareProvider: MediaLibraryQueryProviding, MediaFileBrowsing, Exte
         catalogStore: (any ShareCatalogReading)? = nil
     ) {
         self.session = session
+        self.trackerWatchHistory = trackerWatchHistory
         let resolvedContext = localMediaContext ?? LocalMediaContext(
             accountID: session.server.id,
             profileID: ProfileStore.defaultProfileID,
@@ -149,6 +154,7 @@ public struct ShareProvider: MediaLibraryQueryProviding, MediaFileBrowsing, Exte
         self.catalogAccessor = accessor
         self.watchState = ShareWatchStateService(
             watchStore: watchStore,
+            trackerWatchHistory: trackerWatchHistory,
             accountID: accountID,
             usesCatalogClassification: configuration?.contentType != .personalVideos,
             catalog: { await accessor(false) }
@@ -200,6 +206,20 @@ public struct ShareProvider: MediaLibraryQueryProviding, MediaFileBrowsing, Exte
         await catalogCoordinator.rescan(accountKey: localMediaContext.accountID)
     }
 
+    private var catalogMovieLibrary: MediaLibrary {
+        if libraryConfiguration?.contentType == .movies {
+            return MediaLibrary(id: ShareCatalogID.moviesLibrary, title: libraryConfiguration?.name ?? session.server.name,
+                                kind: .movie)
+        }
+        return MediaLibrary(id: ShareCatalogID.moviesLibrary, title: "Movies", kind: .movie, synthesizedName: .movies)
+    }
+
+    public func studioLibraries() async throws -> [MediaLibrary] {
+        // The studio query itself establishes membership. Don't count unrelated series
+        // or kick the background scanner merely to obtain the one possible movie scope.
+        offersMovieStudios(in: ShareCatalogID.moviesLibrary) ? [catalogMovieLibrary] : []
+    }
+
     public func libraries() async throws -> [MediaLibrary] {
         // Home aggregation calls this at launch, so it must be instant — SQLite
         // reads only (no network) plus a fire-and-forget scan kick. Indexed
@@ -212,11 +232,7 @@ public struct ShareProvider: MediaLibraryQueryProviding, MediaFileBrowsing, Exte
         var result: [MediaLibrary] = []
         switch libraryConfiguration?.contentType {
         case .movies:
-            result.append(MediaLibrary(
-                id: ShareCatalogID.moviesLibrary,
-                title: libraryConfiguration?.name ?? session.server.name,
-                kind: .movie
-            ))
+            result.append(catalogMovieLibrary)
         case .tvShows:
             result.append(MediaLibrary(
                 id: libraryConfiguration?.usesAnimeMetadata == true
@@ -227,8 +243,7 @@ public struct ShareProvider: MediaLibraryQueryProviding, MediaFileBrowsing, Exte
             ))
         case .automatic, .anime, nil:
             if counts.movies > 0 {
-                result.append(MediaLibrary(id: ShareCatalogID.moviesLibrary, title: "Movies", kind: .movie,
-                                           synthesizedName: .movies))
+                result.append(catalogMovieLibrary)
             }
             if counts.tvSeries > 0 {
                 result.append(MediaLibrary(id: ShareCatalogID.tvLibrary, title: "TV Shows", kind: .series,
@@ -279,14 +294,14 @@ public struct ShareProvider: MediaLibraryQueryProviding, MediaFileBrowsing, Exte
     }
 
     private func historyItems(
-        limit: Int, libraryIDs: [String]?, separateNextUp: Bool, forHome: Bool
+        limit: Int, libraryIDs: [String]?, separateNextUp: Bool, forHome: Bool, requireComplete: Bool = false
     ) async throws -> [MediaItem] {
         guard limit > 0 else { return [] }
         // Canonicalize ALL stored state before filtering/limiting so several legacy
         // file-version records collapse to one movie without pushing distinct
         // titles off the row.
         let isPersonalVideos = libraryConfiguration?.contentType == .personalVideos
-        let byCanonical = await watchState.allCanonicalRecords()
+        let byCanonical = try await requireComplete ? watchState.confirmedCanonicalRecords() : watchState.allCanonicalRecords()
         let resumable = byCanonical.filter {
             !$0.value.played
                 && $0.value.position > 1
@@ -312,12 +327,14 @@ public struct ShareProvider: MediaLibraryQueryProviding, MediaFileBrowsing, Exte
                let rawItem = await store.item(id: itemID) {
                 base = rawItem
             } else if isPersonalVideos {
+                if requireComplete { throw AppError.invalidResponse }
                 continue
             } else if let indexed = await catalog.item(id: itemID) {
                 base = indexed
             } else if let rawItem = await store.item(id: itemID) {
                 base = rawItem
             } else {
+                if requireComplete { throw AppError.invalidResponse }
                 continue
             }
             if libraryIDs?.contains(base.libraryID ?? ShareLibraryStore.rootLibraryID) != false {
@@ -384,12 +401,12 @@ public struct ShareProvider: MediaLibraryQueryProviding, MediaFileBrowsing, Exte
     /// `<Overview>`, so this could one day answer; nothing writes them here yet.
     public func items(withPerson personID: String, limit: Int) async throws -> [MediaItem] {
         guard libraryConfiguration?.contentType != .personalVideos else { return [] }
-        return await catalog.itemsWithPerson(id: personID, name: "", limit: limit)
+        return await catalog.itemsWithPerson(id: personID, name: "", limit: limit).map(projectingWatchHistory)
     }
 
     public func items(withPersonNamed name: String, limit: Int) async throws -> [MediaItem] {
         guard libraryConfiguration?.contentType != .personalVideos else { return [] }
-        return await catalog.itemsWithPerson(id: nil, name: name, limit: limit)
+        return await catalog.itemsWithPerson(id: nil, name: name, limit: limit).map(projectingWatchHistory)
     }
 
     public func item(id: String) async throws -> MediaItem {
@@ -424,7 +441,7 @@ public struct ShareProvider: MediaLibraryQueryProviding, MediaFileBrowsing, Exte
                 ?? MediaVersion(id: entry.relativePath, fileName: entry.name, isDefault: true)]
             file.selectedVersionID = file.versions[0].id
             if file.libraryID == nil { file.libraryID = ShareLibraryStore.rootLibraryID }
-            return file
+            return projectingWatchHistory(file)
         }
         throw AppError.notFound
     }
@@ -586,6 +603,10 @@ public struct ShareProvider: MediaLibraryQueryProviding, MediaFileBrowsing, Exte
     }
 
     public func items(in containerID: String, kind: MediaItemKind, page: PageRequest) async throws -> MediaPage {
+        if ShareCatalogID.catalogLibrary(forID: containerID) != nil,
+           libraryConfiguration?.contentType != .personalVideos,
+           let projected = try await projectedLibraryPage(in: containerID, kind: kind, page: page) { return projected }
+        if let projected = try await projectedLibraryPage(in: containerID, kind: kind, page: page) { return projected }
         guard page.filters.isEmpty else { throw AppError.invalidResponse }
         if page.sort.field == .lastEpisodeDateAdded {
             guard supportedSortFields(in: containerID, kind: kind).contains(.lastEpisodeDateAdded) else {
@@ -801,6 +822,28 @@ public struct ShareProvider: MediaLibraryQueryProviding, MediaFileBrowsing, Exte
 
     public var searchesOnDevice: Bool { true }
 
+    private func offersMovieStudios(in libraryID: String) -> Bool {
+        libraryID == ShareCatalogID.moviesLibrary
+            && libraryConfiguration?.contentType != .personalVideos
+            && libraryConfiguration?.contentType != .tvShows
+    }
+
+    public func movieStudios(matching query: String, in libraryID: String) async throws -> [LibraryStudio] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard offersMovieStudios(in: libraryID), !term.isEmpty else { return [] }
+        return try await catalogAccessor(false).movieStudios(matching: term)
+    }
+
+    public func studioMovies(_ studio: LibraryStudio, in libraryID: String, page: PageRequest) async throws -> MediaPage {
+        guard offersMovieStudios(in: libraryID) else {
+            return MediaPage(items: [], startIndex: page.startIndex, totalCount: 0)
+        }
+        var result = try await catalogAccessor(false).studioMovies(studio, page: page)
+        result.items = await watchState.stamp(result.items)
+        try Task.checkCancellation()
+        return result
+    }
+
     public func search(query: String, limit: Int) async throws -> [MediaItem] {
         guard libraryConfiguration?.contentType != .personalVideos else { return [] }
         // Indexed search over the catalog; empty until the first scan populates.
@@ -1001,14 +1044,14 @@ public struct ShareProvider: MediaLibraryQueryProviding, MediaFileBrowsing, Exte
         let item = try await item(id: canonicalItemID, inspectDiscMenu: false)
         // Resume from the newest canonical/legacy member-file state so a movie
         // watched before version grouping still resumes after the upgrade.
-        let records = await watchState.records(for: [canonicalItemID])
-        let record = records[canonicalItemID]
+        let record = trackerWatchHistory?.enabled == true
+            ? nil : await watchState.records(for: [canonicalItemID])[canonicalItemID]
         let storedExtraResume = await catalog?.extraResumeBehavior(fileID: canonicalItemID)
         let extraResume = isPersonalVideos
             ? nil
             : storedExtraResume
                 ?? ShareExtraDiscoveryPolicy.resumeBehavior(forItemID: canonicalItemID)
-        let startPosition = extraResume == false || record?.played == true
+        let localStart = extraResume == false || record?.played == true
             ? 0
             : (record?.position ?? 0)
         var playItem = (mediaSourceID != nil) ? item.selectingVersion(mediaSourceID) : item
@@ -1070,7 +1113,7 @@ public struct ShareProvider: MediaLibraryQueryProviding, MediaFileBrowsing, Exte
             playbackSource: disc.map(PlaybackSource.networkDisc) ?? .networkFile(locator),
             audioTracks: audioTracks,
             subtitleTracks: subtitleTracks,
-            startPosition: startPosition,
+            startPosition: localStart,
             sourceMetadata: sourceMetadata,
             sourceProvider: .mediaShare,
             serverName: session.server.name,
@@ -1091,6 +1134,12 @@ public struct ShareProvider: MediaLibraryQueryProviding, MediaFileBrowsing, Exte
                 forVideoRelPath: relPath, exactStemOnly: isExtra,
                 directoryEntries: opening.directoryEntries, player: externalPlayer
             )
+        }
+        if let trackerWatchHistory, trackerWatchHistory.enabled {
+            request.item.runtime = probedFacts?.durationSeconds ?? item.versions.first(where: { $0.id == relPath })?.duration
+                ?? (item.versions.count <= 1 ? item.runtime : nil)
+            request.item = trackerWatchHistory.project(request.item)
+            request.startPosition = extraResume == false ? 0 : request.item.resumePosition ?? 0
         }
         return request
     }
@@ -1306,6 +1355,12 @@ extension ShareProvider: ContinueWatchingRemovable {
     /// server there is no need to trade one for the other.
     public func removeFromContinueWatching(itemID: String) async throws {
         await watchState.dismissFromContinueWatching(itemID: itemID)
+    }
+}
+
+extension ShareProvider: CompleteWatchHistoryProviding {
+    public func completeWatchHistory() async throws -> [MediaItem] {
+        try await historyItems(limit: .max, libraryIDs: nil, separateNextUp: false, forHome: true, requireComplete: true)
     }
 }
 

@@ -18,6 +18,9 @@ public protocol MediaProvider: Sendable {
     /// The authenticated session this provider is bound to.
     var session: UserSession { get }
 
+    /// Profile-bound read projection. This does not grant any write capability.
+    var trackerWatchHistory: TrackerWatchHistory? { get }
+
     /// Catalog/search cards may expose one external ID but omit the other
     /// namespaces needed to match a title across providers. Fetch full details
     /// before publishing those cards as complete identity-index/search evidence.
@@ -43,6 +46,8 @@ public protocol MediaProvider: Sendable {
     func libraries() async throws -> [MediaLibrary]
 
     /// "Continue Watching" — resumable items and the provider's next-up episodes.
+    /// Mark `MediaItem.isServerWatchHistoryMember` only for cards returned in the
+    /// viewer's server-owned history feed, never for a local resume record alone.
     /// `Int.max` requests the complete feed; network providers must page with
     /// bounded request sizes rather than send that value as a server limit.
     func continueWatching(limit: Int) async throws -> [MediaItem]
@@ -106,6 +111,14 @@ public protocol MediaProvider: Sendable {
     /// hand a trailer straight to the player like any other leaf. Empty when the
     /// backend has no (playable) trailer for the item.
     func trailers(for itemID: String) async throws -> [MediaItem]
+
+    /// Trailers attached to this movie that can play without leaving the player.
+    func cinemaTrailers(for itemID: String) async throws -> [MediaItem]
+
+    /// Server-selected clips in presentation order, excluding the main feature.
+    /// Resolve library membership when sparse trailer metadata would otherwise
+    /// cross a profile's hidden-library boundary.
+    func cinemaPreviews(for item: MediaItem, trailerCount: Int, requiresLibraryID: Bool) async throws -> [CinemaPreview]
 
     /// Local, playable bonus videos attached to an item.
     ///
@@ -531,6 +544,17 @@ public enum MediaProviderURLIdentity {
 // doubles) inherit safe no-ops, so adding the capability never forces every
 // conformer to implement it.
 public extension MediaProvider {
+    var trackerWatchHistory: TrackerWatchHistory? { nil }
+
+    func projectingWatchHistory(_ item: MediaItem) -> MediaItem {
+        trackerWatchHistory?.project(item) ?? item
+    }
+
+    @MainActor package var projectedWatchRevision: UInt64? {
+        guard let trackerWatchHistory, trackerWatchHistory.enabled else { return nil }
+        return trackerWatchHistory.revision
+    }
+
     func episodes(inSeason seasonID: String, ofSeries seriesID: String) async throws -> [MediaItem] {
         try await children(of: seasonID)
     }
@@ -750,6 +774,14 @@ public extension MediaProvider {
     /// trailers, Plex extras) override this; test doubles and other conformers
     /// inherit the safe empty result, so adding the capability stays additive.
     func trailers(for itemID: String) async throws -> [MediaItem] { [] }
+    func cinemaTrailers(for itemID: String) async throws -> [MediaItem] {
+        try await trailers(for: itemID).filter { !$0.isYouTubeTrailer && !$0.opensExternalSource }
+    }
+    func cinemaPreviews(for item: MediaItem, trailerCount: Int, requiresLibraryID: Bool) async throws -> [CinemaPreview] { [] }
+
+    func cinemaPreviews(for item: MediaItem, trailerCount: Int) async throws -> [CinemaPreview] {
+        try await cinemaPreviews(for: item, trailerCount: trailerCount, requiresLibraryID: false)
+    }
 
     /// Default: no attached local extras.
     func extras(for itemID: String) async throws -> [MediaExtra] { [] }
@@ -804,6 +836,10 @@ public struct PageRequest: Equatable, Sendable {
 
     public var allowsServerCollections: Bool {
         collectionPresentation == .serverDefault && sort.field == .name && filters.isEmpty
+    }
+
+    package var usesWatchHistory: Bool {
+        [.unwatched, .inProgress].contains(filters.filter) || [.progress, .plays, .lastPlayed].contains(sort.field)
     }
 
     public func usesServerCollections(for kind: MediaItemKind) -> Bool {

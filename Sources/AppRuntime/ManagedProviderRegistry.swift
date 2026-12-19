@@ -37,7 +37,8 @@ public enum ManagedProviderRegistry {
     public static func make(
         hybridEngineEnabled: Bool = ManagedProviderRegistry.hybridEngineEnabled,
         siloCredentials: (any RotatingCredentialStoring)? = nil,
-        durableStore: DurableLocalStateStore? = nil
+        durableStore: DurableLocalStateStore? = nil,
+        cellularOnlyPath: @escaping @Sendable () -> Bool = { false }
     ) -> ProviderRegistry {
         let registry = ProviderRegistry()
         registerIPTV(into: registry, durableStore: durableStore)
@@ -53,6 +54,8 @@ public enum ManagedProviderRegistry {
                 session: context.session,
                 accountID: context.accountID,
                 credentialRevision: context.credentialRevision,
+                localMediaContext: context.localMediaContext, trackerWatchHistory: context.trackerWatchHistory,
+                durableStore: durableStore,
                 interactiveHTTP: URLSessionHTTPClient(session: .plozzInteractive),
                 hybridEngineEnabled: hybridEngineEnabled
             )
@@ -65,10 +68,12 @@ public enum ManagedProviderRegistry {
                 credentialRevision: context.credentialRevision,
                 cloudTokenResolver: context.cloudTokenResolver,
                 localMediaContext: context.localMediaContext,
+                trackerWatchHistory: context.trackerWatchHistory,
                 durableStore: durableStore,
                 interactiveHTTP: URLSessionHTTPClient(session: .plozzInteractive),
                 hybridEngineEnabled: hybridEngineEnabled,
-                connectionRefresh: PlexProvider.connectionRefresh(for: context.session)
+                connectionRefresh: PlexProvider.connectionRefresh(for: context.session),
+                cellularOnlyPath: cellularOnlyPath
             )
         }
         return registry
@@ -81,6 +86,7 @@ public enum ManagedProviderRegistry {
         registry.register(.emby) { context in
             JellyfinProvider(
                 session: context.session, accountID: context.accountID, credentialRevision: context.credentialRevision,
+                trackerWatchHistory: context.trackerWatchHistory,
                 interactiveHTTP: URLSessionHTTPClient(session: .plozzInteractive),
                 embyConnectionToken: context.embyConnectionToken, hybridEngineEnabled: hybridEngineEnabled,
                 authenticatedStreamProber: authenticatedStreamProber

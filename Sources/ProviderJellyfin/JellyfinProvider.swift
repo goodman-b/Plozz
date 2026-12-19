@@ -23,6 +23,8 @@ private actor JellyfinFilePresentations {
     }
 }
 
+extension JellyfinProvider: MediaTagProviding {}
+
 extension JellyfinProvider: ServerProfilePhotoProviding {
     public func currentProfilePhoto() async throws -> ServerProfilePhoto? {
         try await client.currentProfilePhoto(userID: session.userID)
@@ -34,15 +36,19 @@ extension JellyfinProvider: ServerProfilePhotoProviding {
 /// Holds an authenticated `JellyfinClient` and maps Jellyfin DTOs onto the
 /// provider-agnostic `CoreModels` types. Feature modules depend only on
 /// `MediaProvider`; this is the single place Jellyfin specifics live.
-public struct JellyfinProvider: DownloadVersionBatchProviding, ServerRatingsProviding, SeriesResumeProviding, SeriesIdentityProviding, SeriesPremiereProviding, AuthenticatedHTTPOriginProviding, ServerAddressUpdating, EpisodeListingEvidenceProviding {
+public struct JellyfinProvider: CompleteWatchHistoryProviding, DownloadVersionBatchProviding, LibraryCatalogCandidateProviding, ServerRatingsProviding, SeriesResumeProviding, SeriesIdentityProviding, SeriesPremiereProviding, AuthenticatedHTTPOriginProviding, ServerAddressUpdating, EpisodeListingEvidenceProviding {
     public var playbackInventoryRequiresEnrichment: Bool { true }
 
     public let kind: ProviderKind
     public let session: UserSession
+    public let trackerWatchHistory: TrackerWatchHistory?
     public let accountID: String
     public let credentialRevision: CredentialRevision
     let client: JellyfinClient
+    let homeDismissals: JellyfinHomeDismissals?
     let libraryRequests = JellyfinDiscoveryRequests<[MediaLibrary]>()
+    private static let catalogSearchWidth = 4
+    private let catalogSearchLimit = ConcurrencyLimiter(limit: Self.catalogSearchWidth)
     let collectionLibraryCache = MediaBrowserCollectionLibraryCache()
     let videoPlaylistCache = VideoPlaylistSnapshotCache()
     let liveTVLeases = JellyfinLiveTVLeaseStore()
@@ -76,6 +82,9 @@ public struct JellyfinProvider: DownloadVersionBatchProviding, ServerRatingsProv
         session: UserSession,
         accountID: String? = nil,
         credentialRevision: CredentialRevision = CredentialRevision(),
+        localMediaContext: LocalMediaContext? = nil,
+        trackerWatchHistory: TrackerWatchHistory? = nil,
+        durableStore: DurableLocalStateStore? = nil,
         http: HTTPClient = URLSessionHTTPClient(),
         interactiveHTTP: HTTPClient? = nil,
         embyConnectionToken: (@Sendable () async throws -> String)? = nil,
@@ -91,8 +100,12 @@ public struct JellyfinProvider: DownloadVersionBatchProviding, ServerRatingsProv
         precondition(session.server.provider.usesMediaBrowserAPI)
         self.kind = session.server.provider
         self.session = session
+        self.trackerWatchHistory = trackerWatchHistory
         self.accountID = accountID ?? session.server.id
         self.credentialRevision = credentialRevision
+        homeDismissals = localMediaContext.flatMap { context in
+            durableStore.map { JellyfinHomeDismissals(context: context, session: session, store: $0) }
+        }
         self.themeArchiveResolver = themeArchiveResolver
         self.authenticatedStreamProber = authenticatedStreamProber
         self.hybridEngineEnabled = hybridEngineEnabled
@@ -252,6 +265,13 @@ public struct JellyfinProvider: DownloadVersionBatchProviding, ServerRatingsProv
         return recommendationSections(recommendations, limit: limit, forHome: true)
     }
 
+    public func completeWatchHistory() async throws -> [MediaItem] {
+        let outcome = try await continueWatchingDTOs(limit: .max, parentID: nil, forHome: true)
+        if let error = outcome.firstError { throw error }
+        guard outcome.items.allSatisfy({ $0.Type?.isEmpty == false }) else { throw AppError.invalidResponse }
+        return outcome.items.map(historyItem)
+    }
+
     public func homeContinueWatching(
         limit: Int, inLibraries libraryIDs: [String]?, separateNextUp: Bool
     ) async throws -> [MediaItem] {
@@ -264,13 +284,15 @@ public struct JellyfinProvider: DownloadVersionBatchProviding, ServerRatingsProv
         } ?? [nil]
         var items: [MediaItem] = []
         var seen = Set<String>()
+        let dismissals = try homeDismissals?.snapshot() ?? .init()
         for parentID in parents {
             try Task.checkCancellation()
             let resume = try await client.resumeItems(
-                userID: session.userID, limit: limit, parentID: parentID
+                userID: session.userID, limit: dismissals.fetchLimit(limit), parentID: parentID
             )
-            items += resume.filter { seen.insert($0.Id).inserted }.map { dto in
-                let item = map(item: dto)
+            items += resume.filter { dismissals.admits($0) && seen.insert($0.Id).inserted }.compactMap { dto in
+                let item = historyItem(dto)
+                guard ContinueWatchingPolicy.admits(item) else { return nil }
                 return parentID.map { item.taggingLibrary($0) } ?? item
             }
         }
@@ -279,10 +301,13 @@ public struct JellyfinProvider: DownloadVersionBatchProviding, ServerRatingsProv
     }
 
     public func homeNextUp(libraryID: String, limit: Int) async throws -> [MediaItem] {
+        guard limit > 0 else { return [] }
+        let dismissals = try homeDismissals?.snapshot() ?? .init()
         let items = try await client.nextUpItems(
-            userID: session.userID, limit: limit, parentID: libraryID
+            userID: session.userID, limit: dismissals.fetchLimit(limit), parentID: libraryID
         )
-        return items.map { ContinueWatchingPolicy.presentingNextUp(map(item: $0)) }
+        let visible = items.lazy.filter(dismissals.admits).map(historyItem).filter(ContinueWatchingPolicy.admits)
+        return Array(visible.prefix(limit))
     }
 
     /// Continue Watching = in-progress items (`/Items/Resume`) followed by the
@@ -320,7 +345,7 @@ public struct JellyfinProvider: DownloadVersionBatchProviding, ServerRatingsProv
         // must be able to survive the `limit` cut on its stamped recency rather than
         // being dropped merely because in-progress Resume items filled the limit
         // first (r6-jf-precap).
-        let stamped = merged.map { historyItem($0, outcome: outcome, seriesDates: seriesDates) }
+        let stamped = merged.map { stampingSeriesRecency(historyItem($0), using: seriesDates) }
         logContinueWatchingFeed(merged, endpoint: "Items/Resume + Shows/NextUp")
         let ordered = orderedByEffectiveRecency(forHome ? stamped.filter(ContinueWatchingPolicy.admits) : stamped)
         return limit == Int.max ? ordered : Array(ordered.prefix(limit))
@@ -422,38 +447,32 @@ public struct JellyfinProvider: DownloadVersionBatchProviding, ServerRatingsProv
 
     private struct ContinueWatchingDTOOutcome {
         let items: [BaseItemDto]
-        let nextUpIDs: Set<String>
         let successfulEndpointCount: Int
         let firstError: AppError?
     }
 
-    private func historyItem(
-        _ dto: BaseItemDto, outcome: ContinueWatchingDTOOutcome, seriesDates: [String: Date]
-    ) -> MediaItem {
-        let item = map(item: dto)
-        return stampingSeriesRecency(
-            outcome.nextUpIDs.contains(dto.Id) ? ContinueWatchingPolicy.presentingNextUp(item) : item,
-            using: seriesDates
-        )
+    private func historyItem(_ dto: BaseItemDto) -> MediaItem {
+        ContinueWatchingPolicy.serverMember(map(item: dto))
     }
 
     /// Fetches the two server-owned Continue Watching feeds independently.
-    /// Raw history keeps Resume's position. Home can prefer an independently
-    /// earned Next Up card over a brief resume of the same episode.
+    /// When both feeds return an episode, keep Resume's saved position.
     private func continueWatchingDTOs(
         limit: Int,
         parentID: String?,
         seriesID: String? = nil,
         forHome: Bool = false
     ) async throws -> ContinueWatchingDTOOutcome {
+        let dismissals = try forHome ? homeDismissals?.snapshot() ?? .init() : .init()
+        let fetchLimit = dismissals.fetchLimit(limit)
         async let resumeTask = client.resumeItems(
             userID: session.userID,
-            limit: limit,
+            limit: fetchLimit,
             parentID: parentID
         )
         async let nextUpTask = client.nextUpItems(
             userID: session.userID,
-            limit: limit,
+            limit: fetchLimit,
             parentID: parentID,
             seriesID: seriesID
         )
@@ -492,23 +511,13 @@ public struct JellyfinProvider: DownloadVersionBatchProviding, ServerRatingsProv
         }
 
         var seen = Set<String>()
-        let nextUpIDs: Set<String> = forHome ? Set(nextUp.map(\.Id)) : []
-        // Prefer useful resume progress, but not a brief play over the same
-        // episode independently returned by the non-resumable Next Up feed.
-        let preferredResume = resume.filter { dto in
-            !nextUpIDs.contains(dto.Id) || !ContinueWatchingPolicy.isBriefResume(
-                JellyfinTicks.seconds(fromTicks: dto.UserData?.PlaybackPositionTicks),
-                duration: JellyfinTicks.seconds(fromTicks: dto.RunTimeTicks)
-            )
-        }
-        let merged = (preferredResume + nextUp).filter { seen.insert($0.Id).inserted }
+        let merged = (resume + nextUp).filter { dismissals.admits($0) && seen.insert($0.Id).inserted }
         let scope = parentID == nil ? "account" : seriesID == nil ? "library" : "series"
         PlozzLog.networking.info(
             "\(kind.rawValue) history scope=\(scope) resume=\(resume.count) nextUp=\(nextUp.count) successfulFeeds=\(successfulEndpointCount)/2 items=\(merged.count)"
         )
         return ContinueWatchingDTOOutcome(
             items: merged,
-            nextUpIDs: nextUpIDs,
             successfulEndpointCount: successfulEndpointCount,
             firstError: firstError
         )
@@ -745,7 +754,7 @@ public struct JellyfinProvider: DownloadVersionBatchProviding, ServerRatingsProv
         var result: [MediaItem] = []
         for (libraryID, outcome) in zip(libraryIDs, perLibrary) {
             for dto in outcome.items {
-                let item = historyItem(dto, outcome: outcome, seriesDates: seriesDates)
+                let item = stampingSeriesRecency(historyItem(dto), using: seriesDates)
                 guard !forHome || ContinueWatchingPolicy.admits(item), seen.insert(dto.Id).inserted else { continue }
                 result.append(item.taggingLibrary(libraryID))
             }
@@ -815,7 +824,7 @@ public struct JellyfinProvider: DownloadVersionBatchProviding, ServerRatingsProv
                 item.mediaInfo = facts.mediaInfo
                 item.filePresentationEvidence = .resolved(revision)
                 try Task.checkCancellation()
-                return item
+                return projectingWatchHistory(item)
             }
         }
         if kind == .jellyfin, dto.isIndexedSingleVideoFile {
@@ -831,7 +840,7 @@ public struct JellyfinProvider: DownloadVersionBatchProviding, ServerRatingsProv
             }
         }
         try Task.checkCancellation()
-        return item
+        return projectingWatchHistory(item)
     }
 
     private func filePresentationRevision(_ dto: BaseItemDto) -> String? {
@@ -869,14 +878,7 @@ public struct JellyfinProvider: DownloadVersionBatchProviding, ServerRatingsProv
         if item.kind == .movie || item.kind == .episode {
             let inventory = try await client.playbackSourceInventory(userID: session.userID, itemID: id)
             try Task.checkCancellation()
-            do {
-                try validateStreamingDecision(inventory)
-            } catch {
-                HTTPResponseDiagnostics.recordValidationFailure(
-                    .serverRejected, route: .playbackInventory, sourceCount: inventory.MediaSources.count
-                )
-                throw error
-            }
+            try validateStreamingDecision(inventory, route: .playbackInventory)
             let ids = inventory.MediaSources.compactMap(\.Id)
             guard !ids.isEmpty, ids.count == inventory.MediaSources.count,
                   ids.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
@@ -918,7 +920,7 @@ public struct JellyfinProvider: DownloadVersionBatchProviding, ServerRatingsProv
             }
             await probeDescriptors.remember(itemID: id, sources: sources)
         }
-        return item
+        return projectingWatchHistory(item)
     }
 
     public func trailers(for itemID: String) async throws -> [MediaItem] {
@@ -1177,12 +1179,25 @@ public struct JellyfinProvider: DownloadVersionBatchProviding, ServerRatingsProv
         )
     }
 
+    public func tagCandidates(_ tag: String, in libraryID: String, kind: MediaItemKind, page: PageRequest) async throws -> MediaPage {
+        // A literal list separator must not turn one tag into a multi-tag query.
+        let singleTag = tag.contains("|") || tag.contains(",") ? nil : tag
+        let response = try await client.items(
+            userID: session.userID, parentID: libraryID, includeItemTypes: Self.query(forContainerKind: kind).includeItemTypes,
+            recursive: true, startIndex: page.startIndex, limit: page.limit, sort: page.sort,
+            fields: "PrimaryImageAspectRatio,ProviderIds,Genres,Tags", tag: singleTag
+        )
+        guard let total = response.TotalRecordCount else { throw AppError.invalidResponse }
+        return MediaPage(items: response.Items.map(map(item:)), startIndex: page.startIndex, totalCount: total)
+    }
+
     public func items(in containerID: String, kind: MediaItemKind, page: PageRequest) async throws -> MediaPage {
         if page.sort.field == .lastEpisodeDateAdded && kind != .series { throw AppError.invalidResponse }
         if containerID == collectionDirectoryID {
             guard kind == .collection, page.filters.isEmpty else { throw AppError.invalidResponse }
             return try await collections(in: containerID, page: page)
         }
+        if let projected = try await projectedLibraryPage(in: containerID, kind: kind, page: page) { return projected }
         let (recursive, includeItemTypes) = Self.query(forContainerKind: kind)
         PlozzLog.networking.info(
             "Library browse: container=\(containerID) kind=\(kind.rawValue) recursive=\(recursive) types=\(includeItemTypes.joined(separator: ",")) start=\(page.startIndex) limit=\(page.limit) sort=\(page.sort.field.rawValue)/\(page.sort.direction.rawValue)"
@@ -1483,6 +1498,65 @@ public struct JellyfinProvider: DownloadVersionBatchProviding, ServerRatingsProv
 
     // MARK: Search
 
+    public func libraryCandidates(for items: [MediaItem], kind mediaKind: MediaItemKind, excludingLibraries disabled: [String]) async throws -> [MediaItem] {
+        guard items.count <= 20, mediaKind == .movie || mediaKind == .series else { throw AppError.invalidResponse }
+        let ids = Set(items.compactMap { $0.providerID(.tmdb).flatMap(Int.init) }.filter { $0 > 0 }).sorted()
+        guard !items.isEmpty, kind != .emby || !ids.isEmpty else { return [] }
+        let type = mediaKind == .movie ? "Movie" : "Series"
+        let roots: [String?]
+        if disabled.isEmpty {
+            roots = [nil]
+        } else {
+            roots = try await client.userViews(userID: session.userID).filter {
+                !disabled.contains($0.Id) && ["", "mixed", mediaKind == .movie ? "movies" : "tvshows"].contains($0.CollectionType?.lowercased() ?? "")
+            }.map(\.Id)
+        }
+        var records: [MediaItem] = []
+        for root in roots {
+            try Task.checkCancellation()
+            if kind == .emby {
+                records += try await client.embyCatalogCandidates(userID: session.userID, tmdbIDs: ids, type: type, parentID: root)
+                    .map { map(item: $0).taggingLibrary(root) }
+            } else {
+                // Jellyfin ignores Emby's ID filter. Share the server budget across
+                // rails, and let each rail refill only its own four pending slots.
+                records += try await withThrowingTaskGroup(of: (Int, [MediaItem]).self) { group in
+                    var iterator = items.indices.makeIterator()
+                    func enqueue() {
+                        guard let i = iterator.next() else { return }
+                        group.addTask {
+                            let hits = try await catalogSearchLimit.runUnlessCancelled {
+                                try await catalogMatches(for: items[i], type: type, root: root)
+                            }
+                            return (i, hits)
+                        }
+                    }
+                    for _ in 0..<Self.catalogSearchWidth { enqueue() }
+                    var ordered = Array(repeating: [MediaItem](), count: items.count)
+                    for try await (index, hits) in group {
+                        try Task.checkCancellation()
+                        ordered[index] = hits
+                        enqueue()
+                    }
+                    return ordered.flatMap { $0 }
+                }
+            }
+        }
+        return records
+    }
+
+    private func catalogMatches(for item: MediaItem, type: String, root: String?) async throws -> [MediaItem] {
+        for title in item.catalogLookupTitles {
+            try Task.checkCancellation()
+            let matches = try await client.searchItems(userID: session.userID, searchTerm: title,
+                includeItemTypes: [type], limit: 20, parentID: root)
+                .map { map(item: $0).taggingLibrary(root) }
+                .filter { $0.locallyValidatedPlayableSource && HeroDiscoveryIdentityVerification.matches(item, $0) }
+            if !matches.isEmpty { return matches }
+        }
+        return []
+    }
+
     public func searchIncludingCredits(query: String, limit: Int, excludingLibraries disabled: [String]) async throws -> MediaSearchPage {
         let titles = try await search(query: query, limit: limit, excludingLibraries: disabled)
         let term = LibrarySearchQuery(query)
@@ -1636,8 +1710,11 @@ public struct JellyfinProvider: DownloadVersionBatchProviding, ServerRatingsProv
         try await resolvePlayback(for: itemID, mediaSourceID: mediaSourceID, forceTranscode: forceTranscode)
     }
 
-    private func validateStreamingDecision(_ info: PlaybackInfoResponse) throws {
+    private func validateStreamingDecision(
+        _ info: PlaybackInfoResponse, route: ResponseDecodingDiagnostic.Route
+    ) throws {
         guard let error = info.streamingError else { return }
+        HTTPResponseDiagnostics.recordValidationFailure(.serverRejected, route: route, sourceCount: info.MediaSources.count)
         PlozzLog.playback.error("Server rejected streaming negotiation: \(error.diagnosticCode ?? "unspecified")")
         throw error
     }
@@ -1646,8 +1723,19 @@ public struct JellyfinProvider: DownloadVersionBatchProviding, ServerRatingsProv
         for itemID: String, mediaSourceID: String?, forceTranscode: Bool,
         streaming: StreamingPlaybackOptions? = nil
     ) async throws -> PlaybackRequest {
+        try await PlaybackPreparationDiagnostics.capture(provider: kind, operation: .negotiation) {
+            try await negotiatePlayback(for: itemID, mediaSourceID: mediaSourceID,
+                                        forceTranscode: forceTranscode, streaming: streaming)
+        }
+    }
+
+    private func negotiatePlayback(
+        for itemID: String, mediaSourceID: String?, forceTranscode: Bool,
+        streaming: StreamingPlaybackOptions?
+    ) async throws -> PlaybackRequest {
         try streaming?.quality.validate()
         try Task.checkCancellation()
+        if streaming?.isCinemaPreview == true, !Self.validCinemaID(itemID) { throw AppError.invalidResponse }
         // Jellyfin needs two independent round-trips here — the item detail and
         // the playback decision (media sources). They don't depend on each other,
         // so issue them concurrently to halve the time-to-first-frame latency
@@ -1688,11 +1776,16 @@ public struct JellyfinProvider: DownloadVersionBatchProviding, ServerRatingsProv
         try Task.checkCancellation()
         var info = initialInfo
         var streaming = streaming
-        try validateStreamingDecision(info)
+        try validateStreamingDecision(info, route: .playbackNegotiation)
         guard var source = Self.selectSource(mediaSourceID, for: itemID, in: info.MediaSources) else {
             PlozzLog.playback.error("The server did not return a playable matching source.")
             if streaming != nil || !info.MediaSources.isEmpty { throw StreamingQualityError.sourceUnavailable }
             throw AppError.notFound
+        }
+        if streaming?.isCinemaPreview == true {
+            guard detail.Id == itemID, detail.isLocalCinemaVideo, source.isLocalCinemaSource else {
+                throw StreamingQualityError.sourceUnavailable
+            }
         }
         if let options = streaming {
             let tracks = (source.MediaStreams ?? detail.MediaStreams ?? []).filter { $0.Type == "Audio" }.map(map(stream:))
@@ -1704,8 +1797,12 @@ public struct JellyfinProvider: DownloadVersionBatchProviding, ServerRatingsProv
         }
         let mustConvert = forceTranscode || (streaming.map { $0.forceTranscoding || !source.fits($0.quality) } ?? false)
         if mustConvert, source.SupportsTranscoding == false {
+            HTTPResponseDiagnostics.recordValidationFailure(.conversionNotSupported, route: .playbackNegotiation)
             PlozzLog.playback.error("Server marked this source as unavailable for transcoding.")
-            throw StreamingQualityError.noCompatibleStream
+            let originalSourceID = source.Id.flatMap {
+                source.SupportsDirectPlay == true && !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? $0 : nil
+            }
+            throw StreamingQualityError.conversionUnavailable(originalSourceID: originalSourceID)
         }
         if streaming != nil, !mustConvert, source.SupportsDirectPlay == true {
             source.TranscodingUrl = nil
@@ -1722,7 +1819,7 @@ public struct JellyfinProvider: DownloadVersionBatchProviding, ServerRatingsProv
             )
             pendingSessionID = info.PlaySessionId
             try Task.checkCancellation()
-            try validateStreamingDecision(info)
+            try validateStreamingDecision(info, route: .playbackNegotiation)
             guard let converted = Self.selectSource(source.Id ?? mediaSourceID, for: itemID, in: info.MediaSources),
                   converted.Id == source.Id, converted.TranscodingUrl != nil else {
                 PlozzLog.playback.error("Server did not provide the requested bounded transcode.")
@@ -1733,6 +1830,9 @@ public struct JellyfinProvider: DownloadVersionBatchProviding, ServerRatingsProv
         }
         guard !mustConvert || source.TranscodingUrl != nil else {
             throw StreamingQualityError.unavailable
+        }
+        if streaming != nil, source.SupportsDirectPlay == false, source.TranscodingUrl == nil {
+            throw StreamingQualityError.noCompatibleStream
         }
         if let streaming, source.TranscodingUrl != nil {
             source.TranscodingUrl = try source.boundedTranscodingURL(
@@ -1776,17 +1876,41 @@ public struct JellyfinProvider: DownloadVersionBatchProviding, ServerRatingsProv
         // Native-only hosts still need container repair for DoVi MKV / hev1.
         // Aether owns that repair locally; overriding its direct-play decision
         // needlessly introduces another server negotiation and encoding session.
-        if !hybridEngineEnabled, streaming == nil, !forceTranscode,
-           Self.shouldRequestDoViRemux(source) || Self.shouldRequestHvc1Remux(source) {
+        let legacyRepair = !hybridEngineEnabled && streaming == nil
+            && (Self.shouldRequestDoViRemux(source) || Self.shouldRequestHvc1Remux(source))
+        let container = source.Container?.lowercased() ?? ""
+        let externalRepair = streaming?.usesSystemVideoPresentation == true && !mustConvert
+            && source.TranscodingUrl == nil && source.SupportsDirectStream != false
+            && streaming?.subtitleTrack?.isBitmapSubtitle != true
+            && (container.contains("matroska") || container.contains("mkv") || Self.shouldRequestHvc1Remux(source))
+        if !forceTranscode, legacyRepair || externalRepair {
             let selectedSourceID = source.Id ?? mediaSourceID
-            if let remuxInfo = try? await client.playbackInfo(
-                userID: session.userID,
-                itemID: itemID,
-                mediaSourceID: selectedSourceID,
-                mode: .remux
-            ) {
+            do {
+                let remuxInfo = try await client.playbackInfo(
+                    userID: session.userID, itemID: itemID, mediaSourceID: selectedSourceID,
+                    mode: .remux, streaming: externalRepair ? streaming : nil
+                )
+                var candidate = Self.selectSource(selectedSourceID, for: itemID, in: remuxInfo.MediaSources)
+                var rejection: String?
+                // Jellyfin can advertise HLS through TranscodingUrl while setting
+                // SupportsDirectStream to false for its separate HTTP direct-stream path.
+                if remuxInfo.streamingError != nil {
+                    rejection = "serverRejected"
+                } else if candidate == nil || candidate?.Id != source.Id {
+                    rejection = "sourceMismatch"
+                } else if externalRepair, kind == .jellyfin, let offer = candidate {
+                    do {
+                        candidate?.TranscodingUrl = try offer.copyOnlyHLSURL(original: originalSource, audio: streaming?.audioTrack)
+                    } catch {
+                        rejection = error.rawValue
+                        candidate = nil
+                    }
+                } else if externalRepair, candidate?.SupportsDirectStream != true {
+                    rejection = "directStreamUnavailable"
+                    candidate = nil
+                }
                 if remuxInfo.streamingError == nil,
-                   let remuxSource = Self.selectSource(selectedSourceID, for: itemID, in: remuxInfo.MediaSources),
+                   let remuxSource = candidate,
                    remuxSource.Id == source.Id, remuxSource.TranscodingUrl != nil {
                     if let previousSession = pendingSessionID, previousSession != remuxInfo.PlaySessionId {
                         await releaseStreamingEncoding(previousSession)
@@ -1798,6 +1922,11 @@ public struct JellyfinProvider: DownloadVersionBatchProviding, ServerRatingsProv
                 } else if let rejectedSession = remuxInfo.PlaySessionId, rejectedSession != pendingSessionID {
                     await releaseStreamingEncoding(rejectedSession)
                 }
+                if externalRepair {
+                    HandoffDiagnostics.emit("homeview COPY_REPAIR accepted=\(didRemux) reason=\(rejection ?? (didRemux ? "accepted" : "missingURL"))")
+                }
+            } catch {
+                if externalRepair { HandoffDiagnostics.emit("homeview COPY_REPAIR negotiationFailed=true") }
             }
             try Task.checkCancellation()
         }
@@ -1823,6 +1952,12 @@ public struct JellyfinProvider: DownloadVersionBatchProviding, ServerRatingsProv
             playSessionID: info.PlaySessionId,
             didRemux: didRemux
         )
+        if streaming?.isCinemaPreview == true {
+            guard source.isLocalCinemaSource, playbackLocator.resource.pathBase == .configuredBaseURL,
+                  playbackLocator.resource.path.lowercased().hasPrefix("videos/\(itemID.lowercased())/") else {
+                throw StreamingQualityError.sourceUnavailable
+            }
+        }
         if kind == .emby {
             await probeDescriptors.remember(itemID: itemID, sources: [originalSource])
         }
@@ -1913,6 +2048,7 @@ public struct JellyfinProvider: DownloadVersionBatchProviding, ServerRatingsProv
             purpose: .originalFile
         )
 
+        mappedItem = projectingWatchHistory(mappedItem)
         var request = PlaybackRequest(
             item: mappedItem,
             playbackSource: .authenticatedHTTP(playbackLocator),
@@ -1934,6 +2070,10 @@ public struct JellyfinProvider: DownloadVersionBatchProviding, ServerRatingsProv
                 ?? PlaybackRequest.sourceFileName(from: originalSource.Name)
         )
         request.audioSourceID = originalSource.Id
+        if request.hasTransportAudioInventory, !request.audioTracks.contains(where: \.isDefault),
+           let index = source.DefaultAudioStreamIndex, let row = request.audioTracks.firstIndex(where: { $0.id == index }) {
+            request.audioTracks[row].isDefault = true
+        }
         request.burnedInSubtitleTrackID = source.burnedInSubtitleTrackID
         request.serverDecision = source.playbackServerDecision(clientMaxBitrate: streaming?.quality.maximumBitrate)
         request.chapters = MediaChapter.normalized((detail.Chapters ?? []).enumerated().compactMap { index, chapter -> MediaChapter? in
@@ -2421,10 +2561,9 @@ public struct JellyfinProvider: DownloadVersionBatchProviding, ServerRatingsProv
         } ?? []
         if let maxWidth {
             query.removeAll { $0.name.lowercased() == "maxwidth" }
-            query.append(URLQueryItem(
-                name: "maxWidth",
-                value: String(maxWidth)
-            ))
+            // Match itemImageURL's order so re-signing a tagged image keeps
+            // its credential-free URL (and artwork provenance) stable.
+            query.insert(URLQueryItem(name: "maxWidth", value: String(maxWidth)), at: 0)
         }
         query.append(URLQueryItem(
             name: "api_key",
@@ -2441,6 +2580,9 @@ public struct JellyfinProvider: DownloadVersionBatchProviding, ServerRatingsProv
 
     private func artworkPath(_ url: URL) -> String? {
         let addresses = connectionAddresses
+        if addresses.count == 1, let base = addresses.first {
+            return MediaProviderURLIdentity.relativeResourcePath(of: url, under: base)
+        }
         guard let base = MediaProviderURLIdentity.matchingBaseURL(for: url, among: addresses) else { return nil }
         return MediaProviderURLIdentity.relativeResourcePath(of: url, under: base)
     }
@@ -2682,11 +2824,11 @@ public struct JellyfinProvider: DownloadVersionBatchProviding, ServerRatingsProv
         // one.
         let runtime = JellyfinTicks.seconds(fromTicks: dto.RunTimeTicks)
             .flatMap { $0 > 0 ? $0 : nil }
-            ?? Self.runtimeInferredFromProgress(
+            ?? (trackerWatchHistory?.enabled == true ? nil : Self.runtimeInferredFromProgress(
                 position: resumePosition,
                 fraction: playedPercentage
-            )
-        return MediaItem(
+            ))
+        let item = MediaItem(
             id: dto.Id,
             title: dto.Name ?? "Untitled",
             originalTitle: dto.OriginalTitle,
@@ -2700,8 +2842,8 @@ public struct JellyfinProvider: DownloadVersionBatchProviding, ServerRatingsProv
             // Populating `seasonNumber` for season items lets SeriesDetailView match a
             // target season by NUMBER across servers (per-server season ids differ)
             // instead of collapsing to the first season.
-            seasonNumber: kind == .season ? dto.IndexNumber : dto.ParentIndexNumber,
-            episodeNumber: dto.IndexNumber,
+            seasonNumber: kind == .episode ? dto.ParentIndexNumber : (kind == .season ? dto.IndexNumber : nil),
+            episodeNumber: kind == .episode ? dto.IndexNumber : nil,
             episodeNumberEnd: kind == .episode ? dto.IndexNumberEnd : nil,
             episodeOrdering: Self.episodeOrdering(dto.DisplayOrder),
             productionYear: dto.ProductionYear,
@@ -2716,7 +2858,7 @@ public struct JellyfinProvider: DownloadVersionBatchProviding, ServerRatingsProv
             genres: dto.Genres ?? [],
             people: Self.people(from: dto, client: client),
             studios: dto.Studios?.compactMap(\.Name).filter { !$0.isEmpty } ?? [],
-            tags: dto.Tags ?? [],
+            tags: dto.tagNames,
             taglines: dto.Taglines ?? [],
             seriesID: dto.SeriesId ?? (kind == .season ? dto.ParentId : nil),
             seasonID: dto.SeasonId,
@@ -2765,6 +2907,7 @@ public struct JellyfinProvider: DownloadVersionBatchProviding, ServerRatingsProv
                 watched: dto.UserData?.Played ?? false
             )
         )
+        return projectingWatchHistory(item)
     }
 
     private static func dimensionMetadata(for dto: BaseItemDto) -> MediaSourceMetadata? {
@@ -3346,7 +3489,27 @@ extension JellyfinProvider: WatchStateProviding {
     }
 }
 
-extension JellyfinProvider: ResumeStateWriting {
+extension JellyfinProvider: ContinueWatchingRemovable, ResumeStateWriting {
+    public func removeFromContinueWatching(itemID: String) async throws {
+        if kind == .emby {
+            try await client.hideFromResume(userID: session.userID, itemID: itemID)
+            return
+        }
+        let item = try await client.item(userID: session.userID, id: itemID)
+        guard item.Id == itemID, let state = item.UserData else { throw AppError.invalidResponse }
+        let lastPlay = Self.parseDate(state.LastPlayedDate)
+        let stamp = Date()
+        if item.Type == "Episode" {
+            guard let homeDismissals else { throw DurableLocalStateError.storageUnavailable }
+            try await WatchMutationDeliveryAuthorization.check()
+            try homeDismissals.hide(itemID, asOf: max(stamp, lastPlay ?? .distantPast))
+        }
+        if (state.PlaybackPositionTicks ?? 0) > 0 {
+            try await WatchMutationDeliveryAuthorization.check()
+            try await setResumePosition(0, itemID: itemID, capturedAt: lastPlay ?? stamp)
+        }
+    }
+
     /// Writes a resume position **out-of-band** (convergence/durability path)
     /// without disturbing any live now-playing session.
     ///

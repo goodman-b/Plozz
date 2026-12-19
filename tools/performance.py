@@ -101,6 +101,15 @@ SCENARIOS = {
         "description": "Restore and revalidate 4,000 unchanged titles across twenty Plex/Jellyfin accounts; require complete membership and every catalog request.",
         "counters": ["accounts", "items", "providerRequests", "publications"],
     },
+    "guide-first-visible-mobile": {
+        "suite": "ui", "platforms": ["iOS"],
+        "test": "LiveTVGuideFirstVisibleTests/testPerformanceFirstVisibleLargeAccountGuide",
+        "file": "Tests/iOSPresentationTests/LiveTVGuideFirstVisibleTests.swift",
+        "description": "Hosted production guide with 28,000 channels across two real IPTV providers and XMLTV indexes; cold open, source switch and warm component reopen while native gap HTTP remains held. Not full app navigation or first-pixel timing.",
+        "counters": ["channels", "sources", "xmltvProgrammes",
+                     *[phase + stage + "Us" for phase in ("cold", "switch", "warm")
+                       for stage in ("Provider", "Index", "Preview", "Published", "Model", "Visible")]],
+    },
     "mobile-home-startup-diagnostics": {
         "suite": "ui", "platforms": ["iOS"],
         "test": "HomeMultiServerLoadingTests/testPerformanceScrollingWhileTwentyServersLoadWithDiagnostics",
@@ -272,6 +281,15 @@ SCENARIOS = {
                      "projectionBuilds", "nonemptySourceQueries", "guideDownloads", "guideImports",
                      "firstWindowNanoseconds", "warmWindowsNanoseconds"],
     },
+    "guide-first-viewport": {
+        "suite": "network", "target": "ProviderIPTVTests",
+        "test": "IPTVPerformanceProbeTests/testPerformanceFirstGuideViewport",
+        "file": "Tests/ProviderIPTVTests/IPTVPerformanceProbeTests.swift",
+        "description": "Time to real listings for the first 12 stations and the next 12, using a pinned Xtream-style lineup and a 48,000-programme guide.",
+        "counters": ["guideBytes", "httpRequests", "downloadedBytes", "parseInvocations",
+                     "retainedRows", "requestedChannels", "coldBatchNanoseconds", "warmBatchNanoseconds",
+                     "indexedChannels"],
+    },
     "guide-large-batches": {
         "suite": "network", "target": "ProviderIPTVTests",
         "test": "IPTVPerformanceProbeTests/testPerformanceLargeGuideBatches",
@@ -301,6 +319,28 @@ SCENARIOS = {
         "file": "Tests/ProviderJellyfinTests/JellyfinRecommendationPerformanceTests.swift",
         "description": "Production recommendation decoding/mapping across Home, picker, preview and two-shelf browsing; 5-ms synthetic transport, exact ordered contents.",
         "counters": ["requests", "bytes", "items"],
+    },
+    **{
+        f"tracker-history-{name}": {
+            "suite": "network", "target": "CoreModelsTests",
+            "test": f"TrackerHistoryPerformanceTests/test{method}",
+            "file": "Tests/CoreModelsTests/TrackerHistoryPerformanceTests.swift",
+            "description": f"Two concurrent indexed tracker-only catalogues, 10,020 titles each, with shelf replay. {detail}",
+            "counters": ["requests", "titleBatches", "rosters", "matches", "replayRequests", "rateLimits", "timeouts"],
+        }
+        for name, method, detail in (
+            ("large", "LargeLibraries", "Both servers healthy."),
+            ("slow", "SlowServer", "One server delays every read by 5 ms."),
+            ("throttled", "ThrottledServer", "One server rate limits the first title batch."),
+            ("recovery", "PartialRecovery", "A delayed roster timeout and a late rate limit preserve verified matches."),
+        )
+    },
+    "series-cached-watch-update": {
+        "suite": "core", "target": "FeatureHomeCoreTests",
+        "test": "SeriesWatchPerformanceTests/testWatchChangesAcrossCachedSeasons",
+        "file": "Tests/FeatureHomeCoreTests/SeriesWatchPerformanceTests.swift",
+        "description": "Mark a series watched and unwatched with 24 populated season caches; verify every episode after each change.",
+        "counters": ["cachedSeasons", "cachedEpisodes"],
     },
     "home-single-collection-row": {
         "suite": "core", "target": "FeatureHomeCoreTests",

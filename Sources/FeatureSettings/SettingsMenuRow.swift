@@ -9,7 +9,9 @@ struct SettingsMenuRow<Options: View>: View {
     let value: Text
     var subtitle: LocalizedStringResource? = nil
     var icon: String? = nil
-    var minimumContentHeight: CGFloat? = nil
+    #if os(tvOS)
+    var isExperimental = false
+    #endif
     @ViewBuilder var options: () -> Options
 
     var body: some View {
@@ -20,38 +22,17 @@ struct SettingsMenuRow<Options: View>: View {
             SettingsSectionLabel(
                 title: Text(title), icon: icon, assetIcon: nil,
                 value: value, subtitle: subtitle.map(Text.init),
-                accessorySymbol: "chevron.up.chevron.down"
+                accessorySymbol: "chevron.up.chevron.down", isExperimental: isExperimental
             )
         }
         .menuStyle(.button)
         .buttonStyle(SettingsFocusButtonStyle(size: .contained))
-        .accessibilityLabel(Text(title))
+        .accessibilityLabel(isExperimental ? Text(title) + Text(verbatim: ", ") + Text("Experimental") : Text(title))
         .accessibilityValue(value)
         #else
-        Menu {
+        SettingsControlMenu(title, value: value, icon: icon, subtitle: subtitle) {
             options().pickerStyle(.inline)
-        } label: {
-            VStack(alignment: .leading, spacing: 4) {
-                LabeledContent {
-                    HStack {
-                        if let icon { Image(systemName: icon) }
-                        SettingsMenuValue(value)
-                    }
-                } label: {
-                    Text(title)
-                }
-                if let subtitle {
-                    Text(subtitle)
-                        .font(SettingsRowMetrics.descriptionFont)
-                        .plozzForeground(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .frame(minHeight: minimumContentHeight)
         }
-        .settingsActionRow()
-        .accessibilityLabel(Text(title))
-        .accessibilityValue(value)
         #endif
     }
 }

@@ -3,6 +3,84 @@ import notify
 
 @MainActor
 final class NativeSidebarHandoffTests: XCTestCase {
+    func testSearchCategoryRowScrollsAndFiltersWithTheRemote() throws {
+        continueAfterFailure = false
+        try inspectSearchTags(language: "fr", labels: ["Meilleurs résultats", "Films", "Séries TV", "Épisodes",
+                                                      "Autres", "Distribution et équipe", "Pas dans votre bibliothèque"])
+        try inspectSearchTags(language: "en", labels: ["Top Results", "Movies", "TV Shows", "Episodes",
+                                                      "Other", "Cast & Crew", "Not in Your Library"])
+    }
+
+    private func inspectSearchTags(language: String, labels: [String]) throws {
+        let app = XCUIApplication(bundleIdentifier: "com.thatcube.Plozz.FocusHost")
+        let resubmit = "com.thatcube.Plozz.test.search-tags.\(UUID().uuidString)"
+        app.launchEnvironment["PLOZZ_FIXTURE_RESUBMIT_QUERY"] = resubmit
+        app.launchArguments = ["--all-search-scopes", "-AppleLanguages", "(\(language))"]
+        app.launch()
+        defer { app.terminate() }
+        let tags = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'search-scope-'"))
+        let buttons = ["topResults", "movies", "tvShows", "episodes", "other", "castAndCrew", "notInLibrary"].map {
+            tags["search-scope-\($0)"]
+        }
+        let row = app.scrollViews["search-category-row"].firstMatch
+        XCTAssertTrue(buttons[0].waitForExistence(timeout: 12), app.debugDescription)
+        XCTAssertTrue(row.exists, app.debugDescription)
+        let keyboard = app.keyboards.firstMatch.frame
+        XCTAssertFalse(keyboard.isEmpty)
+        let isGrid = keyboard.height > keyboard.width
+        let viewport = row.frame.intersection(app.frame)
+        XCTAssertFalse(viewport.isEmpty)
+        XCTAssertFalse(viewport.intersects(keyboard), "The category row must not cover the keyboard")
+        func capture(_ state: String) {
+            let shot = XCTAttachment(screenshot: app.screenshot())
+            shot.name = "\(language) \(isGrid ? "grid" : "linear") tags - \(state)"
+            shot.lifetime = .keepAlways
+            add(shot)
+        }
+        XCTAssertTrue(viewport.contains(buttons[0].frame), "\(buttons[0].frame) outside \(viewport) at entry")
+        capture("initial")
+        let remote = XCUIRemote.shared
+        for _ in 0..<9 where app.keyboards.firstMatch.hasFocus { remote.press(isGrid ? .right : .down) }
+        let focusedTag = tags.matching(NSPredicate(format: "hasFocus == true")).firstMatch
+        if !focusedTag.exists { remote.press(.up) }
+        XCTAssertTrue(buttons[0].wait(for: \.hasFocus, toEqual: true, timeout: 3), app.debugDescription)
+        for index in buttons.indices {
+            if index != 0 { remote.press(.right) }
+            XCTAssertTrue(buttons[index].wait(for: \.hasFocus, toEqual: true, timeout: 3), app.debugDescription)
+            XCTAssertTrue(buttons[index].wait(for: \.isSelected, toEqual: true, timeout: 3), buttons[index].label)
+            XCTAssertEqual(buttons[index].label, labels[index])
+            XCTAssertEqual(buttons[index].frame.midY, row.frame.midY, accuracy: 3)
+            XCTAssertTrue(viewport.insetBy(dx: -1, dy: -1).contains(buttons[index].frame), "\(buttons[index].label): \(buttons[index].frame) outside \(viewport)")
+            if index == 0 { capture("first focused") }
+        }
+        capture("last category")
+        XCTAssertTrue(app.buttons["War at Sea"].waitForExistence(timeout: 3))
+        XCTAssertFalse(app.buttons["Warner Lane"].exists)
+        remote.press(.down)
+        assertFocused(app.buttons["War at Sea"], app: app)
+        XCTAssertTrue(buttons[6].isSelected)
+        remote.press(.up)
+        XCTAssertTrue(buttons[6].wait(for: \.hasFocus, toEqual: true, timeout: 3), app.debugDescription)
+        XCTAssertTrue(app.buttons["War at Sea"].exists)
+        if !isGrid {
+            remote.press(.up)
+            XCTAssertTrue(app.keyboards.firstMatch.hasFocus, app.debugDescription)
+            for _ in 0..<4 { remote.press(.left) }
+            for _ in 0..<4 where app.keyboards.firstMatch.hasFocus { remote.press(.down) }
+            XCTAssertTrue(buttons[6].wait(for: \.hasFocus, toEqual: true, timeout: 3), app.debugDescription)
+            XCTAssertTrue(app.buttons["War at Sea"].exists)
+        }
+        remote.press(.left)
+        XCTAssertTrue(app.buttons["Warner Lane"].waitForExistence(timeout: 3))
+        XCTAssertFalse(app.buttons["War at Sea"].exists)
+        for _ in 0..<4 { remote.press(.left) }
+        XCTAssertTrue(buttons[1].wait(for: \.isSelected, toEqual: true, timeout: 3))
+        remote.press(.down)
+        XCTAssertEqual(notify_post(resubmit), UInt32(NOTIFY_STATUS_OK))
+        XCTAssertTrue(buttons[0].wait(for: \.isSelected, toEqual: true, timeout: 3))
+        XCTAssertTrue(app.buttons["Warner Lane"].waitForExistence(timeout: 3))
+    }
+
     func testUnavailableImportedLinkShowsFailureOnPushedDetail() {
         continueAfterFailure = false
         let app = XCUIApplication(bundleIdentifier: "com.thatcube.Plozz.FocusHost")
@@ -37,6 +115,62 @@ final class NativeSidebarHandoffTests: XCTestCase {
         XCTAssertTrue(heading.waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertEqual(filter.frame.midY, heading.frame.midY, accuracy: 6)
         XCTAssertGreaterThan(filter.frame.minX, heading.frame.maxX)
+    }
+
+    func testDiscoverNotInLibraryCanBeSelectedAndClearedWithRemote() {
+        continueAfterFailure = false
+        let app = XCUIApplication(bundleIdentifier: "com.thatcube.Plozz.FocusHost")
+        app.launchArguments = ["--discover-fixture", "--embedded-discover", "-AppleLanguages", "(en)"]
+        app.launch()
+        defer { app.terminate() }
+        let remote = XCUIRemote.shared
+        let label = NSPredicate(format: "elementType == %d AND label BEGINSWITH 'Filter:'",
+                                XCUIElement.ElementType.staticText.rawValue)
+        let filter = app.buttons.containing(label).firstMatch
+        let focusedFilter = app.otherElements.containing(label).matching(NSPredicate(format: "hasFocus == true")).firstMatch
+        let owned = app.buttons["Title 1"].firstMatch
+        let external = app.buttons["Title 2"].firstMatch
+
+        func selectFilter(_ label: String) {
+            XCTAssertTrue(filter.waitForExistence(timeout: 5), app.debugDescription)
+            if !focusedFilter.exists {
+                let focusedCard = app.buttons.matching(NSPredicate(format: "hasFocus == true")).firstMatch
+                for _ in 0..<6 where focusedCard.exists && focusedCard.frame.maxX < filter.frame.minX {
+                    remote.press(.right)
+                }
+                remote.press(.up)
+            }
+            XCTAssertTrue(focusedFilter.waitForExistence(timeout: 3), app.debugDescription)
+            remote.press(.select)
+            let item = app.cells.containing(NSPredicate(format: "label ==[c] %@", label)).firstMatch
+            XCTAssertTrue(item.waitForExistence(timeout: 5), app.debugDescription)
+            for _ in 0..<4 where !hasFocus(item, app: app) { remote.press(.down) }
+            assertFocused(item, app: app, timeout: 3)
+            remote.press(.select)
+            if app.otherElements["Available now"].firstMatch.exists { remote.press(.menu) }
+        }
+
+        XCTAssertTrue(owned.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(external.waitForExistence(timeout: 10), app.debugDescription)
+        selectFilter("Not in your library")
+        XCTAssertTrue(owned.waitForNonExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(external.exists, app.debugDescription)
+        XCTAssertFalse(app.buttons["Title 3"].firstMatch.exists, app.debugDescription)
+        selectFilter("Clear Filters")
+        XCTAssertTrue(owned.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(external.exists, app.debugDescription)
+        XCTAssertTrue(app.staticTexts["Filter: All"].exists, app.debugDescription)
+    }
+
+    func testAvailableNowReachesPopularMovieWithoutFocusingPlaceholders() {
+        let app = XCUIApplication(bundleIdentifier: "com.thatcube.Plozz.FocusHost")
+        app.launchArguments = ["--discover-fixture", "--embedded-discover", "--sparse-owned-discover",
+                               "--exhausted-trending", "-AppleLanguages", "(en)"]
+        app.launch()
+        defer { app.terminate() }
+        XCTAssertTrue(app.staticTexts["No titles match these filters."].firstMatch.waitForExistence(timeout: 10))
+        let movie = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "popularMovies 61")).firstMatch
+        XCTAssertTrue(movie.waitForExistence(timeout: 10), app.debugDescription)
     }
 
     func testDictatedSearchOpensNativeResultsFromPushedHomeDetail() throws {
@@ -93,6 +227,66 @@ final class NativeSidebarHandoffTests: XCTestCase {
             XCTAssertTrue(app.buttons["settings-category-back"].waitForExistence(timeout: 3),
                           "Select must open the category without Back or another handoff. \(app.debugDescription)")
         }
+    }
+
+    /// Metadata Providers inside Artwork is a nested page: Back returns to Artwork
+    /// and its button rather than to the Settings root.
+    func testMetadataProvidersBackReturnsToArtwork() throws {
+        #if targetEnvironment(simulator)
+        continueAfterFailure = false
+        let app = XCUIApplication(bundleIdentifier: "com.thatcube.Plozz.FocusHost")
+        app.launchArguments = ["--native-sidebar-detail-fixture", "--focus-trail", "-com.plozz.syncSetup.enabled", "NO",
+                               "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        defer { app.terminate() }
+        let card = app.buttons["Fixture movie 0"].firstMatch
+        let settings = app.buttons["Settings"].firstMatch
+        XCTAssertTrue(card.waitForExistence(timeout: 30), app.debugDescription)
+        if hasFocus(app.buttons["Home"].firstMatch, app: app) { XCUIRemote.shared.press(.right) }
+        assertFocused(card, app: app)
+        XCUIRemote.shared.press(.left)
+        for _ in 0..<10 where !hasFocus(settings, app: app) { XCUIRemote.shared.press(.down) }
+        assertFocused(settings, app: app)
+        XCUIRemote.shared.press(.select)
+
+        func moveDown(to element: XCUIElement) {
+            XCTAssertTrue(element.waitForExistence(timeout: 5), app.debugDescription)
+            for _ in 0..<20 where !hasFocus(element, app: app) { XCUIRemote.shared.press(.down) }
+            assertFocused(element, app: app, timeout: 5)
+        }
+        moveDown(to: app.buttons["settings-section-appearance"].firstMatch)
+        XCUIRemote.shared.press(.select)
+        moveDown(to: app.buttons["settings-page-artwork"].firstMatch)
+        XCUIRemote.shared.press(.select)
+        let providers = app.buttons["artwork-metadata-providers"].firstMatch
+        moveDown(to: providers)
+        let providersFrame = providers.frame
+        let artworkBack = app.buttons["settings-workspace-back"].firstMatch
+        XCTAssertTrue(artworkBack.exists, app.debugDescription)
+        let backFrame = artworkBack.frame
+        XCUIRemote.shared.press(.select)
+        XCTAssertTrue(app.buttons["settings-category-back"].firstMatch.waitForExistence(timeout: 5)
+                      || app.buttons["settings-workspace-back"].firstMatch.waitForExistence(timeout: 5),
+                      app.debugDescription)
+        XCTAssertFalse(providers.isHittable, "Metadata must cover Artwork. \(app.debugDescription)")
+        let beforeBack = focusTrail(app).count
+        XCUIRemote.shared.press(.menu)
+        assertFocused(providers, app: app, timeout: 5)
+        // Returning must hand focus straight to the source row: no frame on Back, no other row first.
+        let returned = focusTrail(app).entries(after: beforeBack)
+        let landed = returned.compactMap { $0 }
+        XCTAssertFalse(landed.contains { backFrame.insetBy(dx: -8, dy: -8).contains(CGPoint(x: $0.midX, y: $0.midY)) },
+                       "Back flashed focus on return: \(returned)")
+        let first = try XCTUnwrap(landed.first, "No focus recorded after Back: \(returned)")
+        XCTAssertTrue(providersFrame.insetBy(dx: -24, dy: -24).contains(CGPoint(x: first.midX, y: first.midY)),
+                      "First focus after Back must be Metadata Providers \(providersFrame): \(returned)")
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "Back from Metadata Providers"
+        shot.lifetime = .keepAlways
+        add(shot)
+        #else
+        throw XCTSkip("Requires an owned simulator and its FocusHost fixture.")
+        #endif
     }
 
     func testSearchOpensDirectlyFromPushedTitleDetail() throws {
@@ -476,6 +670,26 @@ final class NativeSidebarHandoffTests: XCTestCase {
         XCUIRemote.shared.press(.select)
         assertFocused(home, app: app)
         XCTAssertEqual(app.staticTexts["native-handoff-status"].label, "ready")
+    }
+
+    /// Focus history from the fixture's `--focus-trail` recorder: total count plus recent frames.
+    private struct FocusTrail {
+        let count: Int
+        let recent: [CGRect?]
+
+        /// Entries recorded after `count` had been reached, oldest first.
+        func entries(after previous: Int) -> [CGRect?] {
+            Array(recent.suffix(max(0, min(recent.count, count - previous))))
+        }
+    }
+
+    private func focusTrail(_ app: XCUIApplication) -> FocusTrail {
+        let text = app.staticTexts["focus-trail"].firstMatch.label
+        let parts = text.split(separator: "#", maxSplits: 1).map(String.init)
+        let recent = (parts.count > 1 ? parts[1] : "").split(separator: "|").map { entry -> CGRect? in
+            entry == "none" ? nil : NSCoder.cgRect(for: String(entry))
+        }
+        return FocusTrail(count: Int(parts.first ?? "") ?? 0, recent: recent)
     }
 
     private func assertFocused(

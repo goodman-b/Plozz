@@ -20,6 +20,7 @@ public struct MediaItemEllipsisMenu: View {
     @Environment(\.mediaItemActionHandler) private var handler
     @Environment(\.mediaItemActionContext) private var context
     @Environment(\.mediaItemNavigator) private var navigator
+    @Environment(\.mediaTitleActions) private var titleActions
 
     public init(item: MediaItem) {
         self.item = item
@@ -35,7 +36,8 @@ public struct MediaItemEllipsisMenu: View {
 
     public var body: some View {
         let actions = availableActions()
-        if !actions.isEmpty {
+        let titleAction = titleActions?.action(for: item)
+        if !actions.isEmpty || titleAction != nil {
             Menu {
                 ForEach(actions) { action in
                     Button(role: action.isDestructive ? .destructive : nil) {
@@ -47,6 +49,9 @@ public struct MediaItemEllipsisMenu: View {
                     .accessibilityValue(
                         action.accessibilityState.map(Text.init) ?? Text(verbatim: "")
                     )
+                }
+                if let titleAction {
+                    Button(action: titleAction.perform) { Label(titleAction.title, systemImage: titleAction.symbol) }
                 }
             } label: {
                 Image(systemName: "ellipsis")
@@ -167,6 +172,15 @@ public struct MediaArtworkChromeScrim: View, Equatable {
     /// the darkening start where it is too slight to notice, which is the only
     /// way it can start without announcing itself.
     var stops: [Gradient.Stop] {
+        Self.gradientStops(top: hasTopChrome, bottom: hasBottomChrome, bottomStart: bottomStart, bottomDepth: bottomDepth)
+    }
+
+    nonisolated static func gradientStops(
+        top hasTopChrome: Bool,
+        bottom hasBottomChrome: Bool,
+        bottomStart: CGFloat = 0.52,
+        bottomDepth: CGFloat = 0.78
+    ) -> [Gradient.Stop] {
         let quiet = min(0.34, bottomStart)
         var stops: [Gradient.Stop] = []
         if hasTopChrome {

@@ -113,6 +113,7 @@ struct NativeSidebarDetailFixture: View {
             if let app { RootView(appState: app) } else { ProgressView() }
         }
         .environment(searchInbox)
+        .task { FocusTrailRecorder.shared.start() }
         .task {
             let key = "PLOZZ_FIXTURE_DICTATED_SEARCH"
             guard ProcessInfo.processInfo.environment[key] != nil else { return }
@@ -146,6 +147,35 @@ struct NativeSidebarDetailFixture: View {
             settings.homeLibraryVisibilityModel.setGlobalRowEnabled(true, for: .continueWatching)
             settings.homeLibraryVisibilityModel.setContinueWatchingAction(.openDetails)
             app = state
+        }
+    }
+}
+
+struct AllSearchScopesFixture: View {
+    @State private var model: SearchViewModel
+    @State private var submittedTerm: String?
+
+    init() {
+        let art = SearchFixtureCatalog.items[0].posterURL!
+        let provider = ProductionHomeProvider(poster: art, backdrop: art, logo: art)
+        let source = ResolvedAccount(account: .init(id: "home-fixture", from: provider.session), provider: provider)
+        let model = SearchViewModel(accounts: [source], seerSearch: { _ in
+            .init(items: [.init(id: "missing", title: "War at Sea", kind: .movie)],
+                  people: [.init(id: "tmdb:person:42", name: "Warner Lane")])
+        })
+        model.query = "war"
+        _model = State(initialValue: model)
+    }
+
+    var body: some View {
+        NavigationStack {
+            SearchView(viewModel: model, isActive: true, hasBrowse: false, submittedTerm: $submittedTerm, onSelectPerson: { _ in },
+                       browse: { _ in EmptyView() }, onSelect: { _ in })
+        }
+        .preferredColorScheme(.dark)
+        .task {
+            await FixtureLoadGate(notificationKey: "PLOZZ_FIXTURE_RESUBMIT_QUERY").wait()
+            if !Task.isCancelled { submittedTerm = "war" }
         }
     }
 }
@@ -424,8 +454,8 @@ struct ProductionHomeFixture: View {
             }
         }
         .environment(\.plozzCardFocusStyle, Self.focusStyle)
-        .environment(\.heroTrailerPlayerFactory, HeroTrailerPlayerFactory { player, surface, title, dismiss in
-            BorrowedTrailerPlayer(player: player, surface: surface, title: title, onDismiss: dismiss)
+        .environment(\.heroTrailerPlayerFactory, HeroTrailerPlayerFactory { player, surface, title, showsControls, dismiss in
+            BorrowedTrailerPlayer(player: player, surface: surface, title: title, showsControls: showsControls, onDismiss: dismiss)
         })
         .environment(\.gradientBackgroundsEnabled, !ProcessInfo.processInfo.arguments.contains("--gradient-off"))
         .environment(\.themePalette, ProcessInfo.processInfo.arguments.contains("--gradient-black") ? .pureBlack : .dark)
@@ -1252,11 +1282,8 @@ private struct ProductionHomeContent: View {
                                     )
                                 )
                             case let .row(browser):
-                                HomeRowBrowseView(model: browser, columns: PlozzMetrics.standard.posterColumns) { item in
-                                    PosterCardView(item: item, style: .poster) {
-                                        withCinematicDetailNavigation(for: item) { path.append(item) }
-                                    }
-                                    .navigationEntryFocus(.content)
+                                TVRowBrowser(browser: browser, spoilerSettings: .default, depth: fixture.detailDepth) { item in
+                                    withCinematicDetailNavigation(for: item) { path.append(item) }
                                 }
                             case .watchlist:
                                 WatchlistBrowseView(
@@ -1324,7 +1351,10 @@ private struct ProductionHomeContent: View {
                     }
                 }
             },
-            stackDepth: isLibrarySequence ? fixture.detailDepth : nil,
+            onSelectTag: { tag, subject in
+                HomeBrowseDestination.row(fixture.tagResults(tag, excluding: subject)).push(onto: $path, chrome: fixture.chrome)
+            },
+            stackDepth: isLibrarySequence || ProcessInfo.processInfo.arguments.contains("--tag-browse") ? fixture.detailDepth : nil,
             heroTrailerResolver: { [url = fixture.trailerURL] item in
                 url.map {
                     HeroTrailerSource(
@@ -1350,7 +1380,7 @@ private final class ProductionHomeActions: MediaItemActionHandling {
     private(set) var performed: [MediaItemAction] = []
 
     func actions(for item: MediaItem, context: MediaItemActionContext) -> [MediaItemAction] {
-        [.markWatched, .addToWatchlist, .removeFromContinueWatching]
+        MediaItemActionCatalog.actions(for: item, supportsWatchState: true, supportsWatchlist: true, context: context)
     }
 
     func perform(_ action: MediaItemAction, on item: MediaItem, context: MediaItemActionContext) {
@@ -1529,6 +1559,12 @@ private final class ProductionHomeState {
             background.settings.homeTrailerEnabled = false
             background.settings.detailMode = .off
         }
+    }
+
+    func tagResults(_ tag: String, excluding subject: MediaItem) -> HomeRowBrowseModel {
+        let account = Account(id: "home-fixture", from: provider.session)
+        return .tagged(tag, excluding: subject, accounts: [.init(account: account, provider: provider)],
+                       disabledKeys: [], isCurrent: { true })
     }
 
     func detail(for item: MediaItem, asSeriesContext: Bool = false) -> ItemDetailViewModel {
@@ -1718,7 +1754,7 @@ private final class ProductionHomeState {
     }
 }
 
-private struct ProductionHomeProvider: MediaProvider, WatchlistProviding {
+private struct ProductionHomeProvider: MediaTagProviding, WatchlistProviding {
     let poster: URL
     let backdrop: URL
     let logo: URL
@@ -1789,6 +1825,9 @@ private struct ProductionHomeProvider: MediaProvider, WatchlistProviding {
             posterURL: poster, backdropURL: backdrop
         )
         item.sourceAccountID = "home-fixture"
+        if ProcessInfo.processInfo.arguments.contains("--tag-browse") {
+            item.tags = ["Adventure", "Space travel", "宇宙", "رحلة", "First contact", "Retro", "Expedition"]
+        }
         if ProcessInfo.processInfo.arguments.contains("--unavailable-external-title") {
             let link = try! ExternalMediaLink(contents: Data("https://tv.apple.com/movie/fixture/id".utf8))
             item.versions = [.init(id: "Movie.strmlnk", container: "strmlnk", externalLink: link)]
@@ -1815,6 +1854,7 @@ private struct ProductionHomeProvider: MediaProvider, WatchlistProviding {
             item.seasonID = "fixture-season"
             item.seasonNumber = 1
             item.episodeNumber = index + 1
+            if index == 0, ProcessInfo.processInfo.arguments.contains("--untouched-next-up") { item.resumePosition = nil }
             item.overview = "Episode-specific synopsis for fixture \(index)."
         }
         if ProcessInfo.processInfo.arguments.contains("--held-home-artwork") {
@@ -1845,7 +1885,7 @@ private struct ProductionHomeProvider: MediaProvider, WatchlistProviding {
 
     func libraries() async throws -> [MediaLibrary] {
         if showsSeriesHubs { return [.init(id: "shows", title: "TV Shows", kind: .series)] }
-        if ProcessInfo.processInfo.arguments.contains("--native-sidebar-detail-fixture") {
+        if ProcessInfo.processInfo.arguments.contains("--native-sidebar-detail-fixture") || ProcessInfo.processInfo.arguments.contains("--tag-browse") {
             return [MediaLibrary(id: "detail-sequence-library", title: "Fixture movies", kind: .movie)]
         }
         let shortRows = ProcessInfo.processInfo.arguments.contains("--short-showcase-rows")
@@ -1998,6 +2038,11 @@ private struct ProductionHomeProvider: MediaProvider, WatchlistProviding {
 
     func search(query: String, limit: Int) async throws -> [MediaItem] {
         guard query.caseInsensitiveCompare("war") == .orderedSame else { return [] }
+        if ProcessInfo.processInfo.arguments.contains("--all-search-scopes") {
+            return Array((await SearchFixtureCatalog.items + [
+                MediaItem(id: "extra", title: "War Extras", kind: .video)
+            ]).prefix(limit))
+        }
         return Array(await SearchFixtureCatalog.items.prefix(limit))
     }
     func playbackInfo(for itemID: String) async throws -> PlaybackRequest { throw AppError.notFound }

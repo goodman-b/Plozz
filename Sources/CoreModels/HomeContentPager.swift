@@ -14,17 +14,40 @@ public actor HomeContentPager {
     }
 
     private struct Cursor: Sendable {
+        private struct CatalogKey: Hashable, Sendable {
+            let kind: MediaItemKind
+            let identity: MediaIdentity
+        }
+
         var offset: Int? = 0
         var buffer: [MediaItem] = []
         var position = 0
         var seen = Set<String>()
+        private var catalogKeys = Set<CatalogKey>()
         var emitted: [MediaItem] = []
+
+        mutating func fresh(_ items: [MediaItem], for source: HomeContentSource) -> [MediaItem] {
+            items.filter { item in
+                let first = seen.insert(item.stablePresentationID).inserted
+                guard source.isMDBList else { return first }
+                // Different pages can identify the same work by different
+                // primary IDs. Keep the first entry and remember its aliases.
+                let keys = MediaItemIdentity.identities(for: item).compactMap { id -> CatalogKey? in
+                    guard case .external = id else { return nil }
+                    return CatalogKey(kind: item.kind, identity: id)
+                }
+                let fresh = catalogKeys.isDisjoint(with: keys)
+                catalogKeys.formUnion(keys)
+                return first && fresh
+            }
+        }
     }
 
     public nonisolated let sources: [HomeContentSource]
     private let loader: Loader
     private let serverInfo: [String: SourceServerInfo]
     private let identitySources: @Sendable (MediaItem) -> [MediaSourceRef]
+    package nonisolated let filtersInventory: Bool
     private var cursors: [Cursor]
     private var items: [MediaItem] = []
     private var turn = 0
@@ -33,12 +56,14 @@ public actor HomeContentPager {
     public init(
         sources: [HomeContentSource], serverInfo: [String: SourceServerInfo] = [:],
         identitySources: @escaping @Sendable (MediaItem) -> [MediaSourceRef] = { _ in [] },
+        filtersInventory: Bool = false,
         loader: @escaping Loader
     ) {
         self.sources = HomeContentSource.normalized(sources)
         self.cursors = self.sources.map { _ in Cursor() }
         self.serverInfo = serverInfo
-        self.identitySources = identitySources
+        self.identitySources = { $0.discoverySources.contains(.mdbList) ? [] : identitySources($0) }
+        self.filtersInventory = filtersInventory
         self.loader = loader
     }
 
@@ -77,6 +102,12 @@ public actor HomeContentPager {
         try await gate.runUnlessCancelled { try await self.complete() }
     }
 
+    // A cursor and its cached page belong to one page size. Keep previews,
+    // Browse and full traversals on the same chain, even for sparse results.
+    private nonisolated static func requestSize(for source: HomeContentSource, batchSize: Int) -> Int {
+        source.isMDBList ? 20 : batchSize
+    }
+
     private func complete() async throws -> Snapshot {
         if cursors.allSatisfy({ $0.offset == nil && $0.position == $0.buffer.count }) {
             try Task.checkCancellation()
@@ -97,7 +128,7 @@ public actor HomeContentPager {
                 cursor.emitted += cursor.buffer.dropFirst(cursor.position)
                 cursor.buffer = []
                 cursor.position = 0
-                let pageLimit = sources[index].inventoryPageLimit
+                let pageLimit = Self.requestSize(for: sources[index], batchSize: sources[index].inventoryPageLimit)
                 var parallelPages = pageLimit > PageRequest.defaultLimit
                 var stride: Int?
                 var totalCountHint: Int?
@@ -162,8 +193,9 @@ public actor HomeContentPager {
                                 let page = try result.get()
                                 guard page.nextOffset.map({ $0 > expected }) ?? true,
                                       page.items.count <= limit else { throw AppError.invalidResponse }
-                                let fresh = page.items.filter { cursor.seen.insert($0.stablePresentationID).inserted }
-                                guard page.items.isEmpty || !fresh.isEmpty || page.nextOffset == nil else {
+                                let fresh = cursor.fresh(page.items, for: sources[index])
+                                guard page.items.isEmpty || !fresh.isEmpty || page.nextOffset == nil
+                                        || sources[index].isMDBList else {
                                     throw AppError.invalidResponse
                                 }
                                 cursor.emitted += fresh
@@ -244,9 +276,12 @@ public actor HomeContentPager {
                 let requests = needed.map { ($0, next[$0].offset ?? 0) }
                 let sources = sources
                 let loader = loader
+                let filtersInventory = filtersInventory
                 let fetch: @Sendable ((Int, Int)) async -> (Int, Result<HomeRowPage, AppError>) = { request in
                     do {
-                        return (request.0, .success(try await loader(sources[request.0], request.1, batchSize)))
+                        let source = sources[request.0]
+                        let size = Self.requestSize(for: source, batchSize: filtersInventory ? source.inventoryPageLimit : batchSize)
+                        return (request.0, .success(try await loader(source, request.1, size)))
                     } catch {
                         return (request.0, .failure(
                             error is CancellationError ? .cancelled : (error as? AppError) ?? .invalidResponse
@@ -275,16 +310,18 @@ public actor HomeContentPager {
                 for (index, result) in results {
                     switch result {
                     case let .success(page):
+                        let source = sources[index]
+                        let size = Self.requestSize(for: source, batchSize: filtersInventory ? source.inventoryPageLimit : batchSize)
                         guard let start = next[index].offset,
                               page.nextOffset.map({ $0 > start }) ?? true,
-                              page.items.count <= batchSize else { throw AppError.invalidResponse }
-                        var seen = next[index].seen
-                        let fresh = page.items.filter { seen.insert($0.stablePresentationID).inserted }
-                        next[index].seen = seen
+                              page.items.count <= size
+                        else { throw AppError.invalidResponse }
+                        let fresh = next[index].fresh(page.items, for: source)
                         next[index].offset = page.nextOffset
                         next[index].buffer = fresh
                         next[index].position = 0
-                        scanned += max(1, page.items.count)
+                        // Filtered pages advance over nonmatches, which still count toward the scan budget.
+                        scanned += filtersInventory || source.isMDBList ? size : max(1, page.items.count)
                     case let .failure(error):
                         if error == .cancelled { throw CancellationError() }
                         failures[sources[index].id] = error
@@ -306,7 +343,7 @@ public actor HomeContentPager {
                     visited = 0
                     next[index].emitted.append(item)
                     next[index].position += 1
-                } else if next[index].offset != nil && failures[sources[index].id] == nil {
+                } else if !filtersInventory, next[index].offset != nil && failures[sources[index].id] == nil {
                     // This source's next item belongs before the following source.
                     nextTurn = index
                     reachedScanBoundary = scanned >= scanBudget
@@ -317,6 +354,8 @@ public actor HomeContentPager {
                 consumedTotal += consumed
                 merged = sources.count == 1 ? merged + emitted
                     : MediaItemMerger.merge(merged + emitted, serverInfo: { serverInfo[$0] }, identitySources: identitySources)
+                // Don't hold visible matches behind a full scan of another, possibly untagged, catalog.
+                if filtersInventory, merged.count > items.count { break }
             }
             if reachedScanBoundary { break }
             let canContinue = next.indices.contains {

@@ -57,6 +57,38 @@ both copies and fails. A simulator booted by this invocation is shut down in
 The default whole-run limit is 2,400 seconds (`--timeout`, bounded to 60–7,200).
 Cancellation/timeout stops only the owned process group and preserves evidence.
 
+### Mobile guide visibility while native listings are pending
+
+Select `--scenario guide-first-visible-mobile --platform iOS --sim-id <owned UUID>`
+for the hosted production guide. Run separately on an owned iPhone and iPad.
+Two loopback Xtream accounts each supply 14,000 channels and a real XMLTV index
+(111,992 programmes in total). One channel per account deliberately lacks XMLTV
+listings; its native HTTP response stays held until fixture teardown.
+Channel catalogues are saved during setup; cold means empty guide indexes,
+not first sign-in.
+
+Each iteration measures a fresh provider/index/model opening, a direct configured
+source change, and a fresh component/model opening against the same warmed
+providers and indexes. This is not a cold process, app navigation, a source-menu
+tap, remote-server latency, or physical-device first-pixel timing. Fixture
+creation is outside the stage clock. There is one discarded iteration followed
+by five retained samples.
+The host verifies a foreground-active `UIWindowScene` and supplies SwiftUI's
+active scene environment, which a standalone hosting controller does not inherit
+from an app `Scene`. This keeps the production viewport-request tasks enabled;
+without it, only the explicitly started catalogue reload would be exercised.
+
+The stage counters separate provider entry, index results, provider preview,
+preview publication, model observation, and visible native label observation.
+Visibility requires the label to match a bounded programme belonging to the
+selected source and intersect the window and every clipping ancestor; merely
+finding an offscreen label or a narrow cropped fragment is not success.
+The native response must already be held at that observation.
+Bounds and rendered window captures
+are retained while native HTTP remains pending, with no tap to reveal data.
+A timeout is a failed observation, not a 45-second measurement or a partial pass.
+Model/index timings alone never establish that the programme was visible.
+
 ### Authorized real Jellyfin Home measurement
 
 Select `--scenario home-jellyfin-live` only with permission to query a dedicated
@@ -2347,6 +2379,83 @@ shrinking-shelf races were verified with fixtures, not induced on live servers.
 This is a live-server comparison, not a latency guarantee or a fix for the
 earlier intermittent `invalidResponse`.
 
+#### Discover on Search entry
+
+The slow step on a live LAN Jellyfin viewer was checking library ownership,
+not fetching Trending (120 ms). The same 20 titles needed 23 title requests
+and yielded the same four matching ID leads in each run. Interleaving five
+runs per limit, median candidate-search time was 2,782 ms serial, 1,583 ms
+with two concurrent requests, 998 ms with four and 912 ms with six. These
+are leads, not verified playable copies. Four slots are shared across rails
+per provider. With four slots, checking the first two, four or six titles
+first took 347, 383 or 478 ms respectively (three runs per prefix). The
+four-card prefix cost some throughput: 1,235 ms for all 20 vs. 998 ms unsplit.
+
+Separate Debug simulator recordings compared Search against `818cf915e` with
+a 100 ms catalog response, 40 ms Jellyfin title responses and seeded artwork.
+Each run alternated a newly mounted Search and a return to the same mounted
+Search. Times are action-to-visible-pixels medians over five visits per case
+after a warmup pair, using a compositor clock and recorded entry timestamps.
+
+| Simulator | First placeholder, before / after | First Trending poster, before / after | Poster on tab return, before / after |
+| --- | ---: | ---: | ---: |
+| iPhone | 123 / 103 ms | 1,542 / 293 ms | 34 / 26 ms |
+| Apple TV | 92 / 64 ms | 1,250 / 377 ms | 23 / 57 ms |
+
+The largest gain is **time to real posters**. Before limiting shimmer to
+active rows that have started work, first placeholders took 133 ms on iPhone
+and 114 ms on Apple TV. Mounted returns were already fast and did not improve
+consistently. In the mobile controls, using full media rails for empty rows took
+1,017 ms to the first poster; using Home's loading rails took 296 ms.
+Sharing one viewport measurement across those loading rails also took 296 ms
+and was discarded. First entry after launching the fixture process was slower
+than subsequent mounts: the selected build showed its first poster in 2.19 s
+on iPhone and 1.64 s on Apple TV (one observation each). These are not physical
+device timings, cold image downloads or a benchmark of complete app launch.
+
+A separate read-only live check fed one TMDb Trending page (20 films/series)
+through the production ownership resolver, alternating whole-page and 4+16
+verification three times each. These are medians after catalog retrieval,
+**not** Search-to-poster times:
+
+| Internal viewer configuration | Unsplit: verified page | Split: first four verified | Split: verified page |
+| --- | ---: | ---: | ---: |
+| Plex | 150 ms | 47 ms | 197 ms |
+| Emby | 70 ms | 36 ms | 107 ms |
+| Jellyfin | 1,137 ms | 392 ms | 1,380 ms |
+| Plex + Emby + Jellyfin + native Silo | 1,293 ms | 463 ms | 1,605 ms |
+
+Both shapes preserved order, playback targets, source sets, and the same three
+available titles. Silo has no cold catalog-search fallback: without index
+leads the 20 remained external. A separate known library movie verified
+through each provider's index and lost its playable target when its libraries
+were hidden. Silo's empty-index time is not comparable to the three servers
+that did a live candidate search. No personal library contents were exported.
+The split is used only when Jellyfin is present; Plex and Emby alone can
+already verify the full page quickly. Network-share transports and physical
+devices were not measured in this comparison.
+
+Finally, the iPhone 17 Pro and Apple TV 4K simulators opened Search with all
+four real accounts, a non-admin Seerr viewer and unseeded artwork. Each
+revision had three fresh test-host installs per platform. The clock starts at
+Search entry, after account setup. It stops when the pixels inside a Trending
+poster match the settled artwork for three consecutive frames; text, badges
+and placeholders do not count as posters.
+
+| Median time from Search entry (ms), before / after | iPhone | Apple TV |
+| --- | ---: | ---: |
+| First visible rail content, fresh process | 830 / 732 | 667 / 437 |
+| First poster, fresh process | 6,513 / 2,799 | 5,100 / 2,680 |
+| First poster, return to the still-mounted Search | 37 / 54 | 34 / 35 |
+
+After unmounting and reopening Search in the same process, the new median
+was 828 ms on iPhone and 1,170 ms on Apple TV. The old Apple TV median was
+3,873 ms. Two old iPhone remounts showed artwork at 3,914 and 3,981 ms; the
+third still showed placeholders at the end of its 12-second visit. It was
+not counted as a fast return. The main gain is on opening Search, not on
+switching back to an already visible rail. These are small, sequential
+live-network samples, not a physical-device latency guarantee.
+
 #### Selective networking and Jellyfin scheduling comparison
 
 The non-UI adaptation of [#457](https://github.com/brandomoore/Plozz/pull/457)
@@ -2402,6 +2511,40 @@ not a fingerprint-matched lab pass. The measured Home path loads data, not artwo
 or rendered screens, and does not establish physical-device responsiveness.
 The retained changes provide bounded work and explicit transport ownership, not
 a claimed user-visible speed improvement at these library sizes.
+
+#### Tracker-only Continue Watching
+
+Run the matched controls on an owned tvOS or iOS simulator:
+
+```sh
+python3 tools/performance.py run --platform tvOS --sim-id "$PLOZZ_SIM_ID" \
+  --scenario tracker-history-large tracker-history-slow tracker-history-throttled
+```
+
+Each sample projects 1,000 paused movies and 20 watched episodes against two
+concurrent accounts with 10,020 indexed titles each. The index and snapshot
+are built outside timing. Fresh feeds verify titles and episode rosters, then
+replay each populated shelf in the same traversal with **zero extra reads**.
+Counts are per-account matches summed before Home deduplication. These are
+synthetic provider calls, not HTTP traffic, tracker sync, or UI timings.
+
+| Scenario | Provider behavior | Reads | Matches |
+| --- | --- | ---: | ---: |
+| `tracker-history-large` | Both healthy | 84 | 2,040 |
+| `tracker-history-slow` | One adds 5 ms per read | 84 | 2,040 |
+| `tracker-history-throttled` | One rate limits its first title batch | 44 | 1,020 |
+| `tracker-history-recovery` | One roster times out after 40 ms; the other account rate limits after 500 movies | 75 | 1,539 |
+
+Run `--scenario tracker-history-recovery` separately when comparing against
+the pre-recovery feed. It must retain verified matches from both accounts;
+an early error that discards them is not an equivalent timing baseline.
+
+On tvOS 27.0, comparing the feed before and after `0b85fb98d` in both run
+orders, all three controls stayed within the lab's wall and CPU budgets with
+identical read and match counts. Slow-server median wall time across ten
+samples per version was 322.3 → 322.7 ms. Timings varied between runs, and
+higher throttled resident memory in the grouped runs did not reproduce in
+isolation. These process snapshots do not establish a leak or a speedup.
 
 #### Multi-server transport and Home scale acceptance
 
@@ -3022,6 +3165,16 @@ snapshot records while checking that published broadcasts are preserved.
 `live-tv-schedule-capture` captures 12,000 items, advances the published horizon
 five times, then changes the inputs; full encoding count must fall without
 suppressing that final change. Neither scenario measures CloudKit delivery.
+
+For Live TV favorites, an optimized iPhone 17 Pro simulator replay navigated
+Live TV → Home → Settings → Home four times during 24 local captures of 500
+favorites. Two runs per revision returned all 500 records. Median warm main-thread
+CPU time inside the adapter's capture method (summed across fixture profiles)
+fell from 18–19 ms to about 9 ms; the longest single call fell from 45–48 ms
+to 27–29 ms. This measures record processing, not end-to-end UI responsiveness:
+the longest whole-app scheduling gap varied from 464–495 ms before to 460–561 ms
+after. It does not reproduce or explain a field hang.
+
 `guide-large-batches` downloads a generated 23.8 MB, 48,000-programme XMLTV file
 for two 2,000-channel batches. Request/byte reductions must preserve all 32,000
 requested rows; parse count is separate. It now includes encrypted indexing of
@@ -3030,6 +3183,15 @@ timings. Generation identity verifies one completed import across both queries.
 The older fixture parsed twice without persistence; comparing total time includes
 the new full-catalog write cost, not just a warm-cache speedup. It uses loopback,
 not a real provider, and does not measure rendered scrolling or physical devices.
+
+`guide-first-viewport` uses the same guide but asks for 12 stations at a time,
+with a pinned lineup revision and trusted station IDs as in an Xtream account.
+On the tvOS simulator, five-sample medians for the baseline and the optimized
+parser with caller-priority viewport imports were 6.24 s and 2.85 s to the first
+96 rows, then 1.99 ms and 1.78 ms for the next 96. Each sample still required
+one download and one complete index generation. The parser-only experiment took
+9.21 s cold under higher host load; the runs do not isolate either change's share.
+These are index-return times, not provider gap-fill or on-screen timings.
 
 `collection-discovery` runs the production Jellyfin collection provider over
 356 native collections, with 5-ms synthetic request latency. The fixture retains

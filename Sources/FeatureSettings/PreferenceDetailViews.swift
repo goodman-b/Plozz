@@ -75,11 +75,9 @@ struct AppearanceDetailView: View {
                 SettingsSplitRow(id: "all-screens", title: "All screens") { EmptyView() }
                     .destination(.allScreens),
                 SettingsSplitRow(
-                    id: "customize-home", title: "Home",
+                    id: "customize-libraries", title: "Libraries",
                     sectionStart: .divider
-                ) { EmptyView() }.destination(.customizeHome),
-                SettingsSplitRow(id: "customize-libraries", title: "Libraries") { EmptyView() }
-                    .destination(.customizeLibraries),
+                ) { EmptyView() }.destination(.customizeLibraries),
                 SettingsSplitRow(id: "title-details", title: "Movie & show details") { EmptyView() }
                     .destination(.detailPage)
             ] + (navigation.allowsDiscover ? [
@@ -224,7 +222,8 @@ struct AppearanceDetailView: View {
 
     private var metadataProviderLink: some View {
         VStack(alignment: .leading, spacing: SettingsFormMetrics.relatedControlSpacing) {
-            Button(action: settingsNavigation.openMetadataProviders) {
+            // Pushed onto the current stack, so Back returns to Artwork and this row.
+            SettingsRouteLink(value: .metadata) {
                 Label("Metadata Providers (TMDB, TheTVDB…)", systemImage: "globe")
             }
             .buttonStyle(SettingsFormButtonStyle())
@@ -385,13 +384,13 @@ struct DetailPageDetailView: View {
         var rows = [
             SettingsSplitRow(
                 id: "detail-page-hero-mode",
-                title: "Trailers & music",
+                title: SettingsCopy.trailersAndThemeMusic,
                 sectionStart: detailHeaderSettings == nil ? .heading(Text("Hero")) : nil
             ) {
                 SettingsPageLink {
                     TrailersAndMusicSettingsView(background: heroBackground, themeMusic: themeMusic)
                 } label: {
-                    SettingsDisclosureLabel { Text("Trailers & music") }
+                    SettingsDisclosureLabel { Text(SettingsCopy.trailersAndThemeMusic) }
                 }
                 .accessibilityIdentifier("detail-trailers-music")
             }.labeledControl()
@@ -445,7 +444,7 @@ private struct DetailHeaderRatingsSettingsForm: View {
                     "detail-ratings", fallbackFor: model.settings.showsHeaderRatings ? [] : ["detail-rating-count"]
                 )
             if model.settings.showsHeaderRatings {
-                HeaderReviewScoreCountPicker(settings: $model.settings).settingsSearchAnchor("detail-rating-count")
+                RatingSourcesLink(settings: $model.settings).settingsSearchAnchor("detail-rating-count")
             }
         }
     }
@@ -486,6 +485,7 @@ struct PlaybackDetailView: View {
     /// Whether the active profile has a server that can download subtitles
     /// (Jellyfin or Plex). SDH selection is independent of this capability.
     var canDownloadSubtitles: Bool = true
+    var subtitleProfileID: String?
     var section: PlaybackSettingsSection = .playback
 
     /// The three classifiable content types the per-type rules apply to, in the
@@ -688,7 +688,7 @@ struct PlaybackDetailView: View {
             + skipIntervalRows
             + resumeRows
             + scrubbingRows
-            + controlsAutoHideRows
+            + playerControlsRows
             + upNextRows
             + [SettingsSplitRow(id: "player-tabs", title: "Player tabs") { playerTabsLink }.labeledControl()]
             + discRows
@@ -705,15 +705,29 @@ struct PlaybackDetailView: View {
         .accessibilityIdentifier("playback-player-tabs")
     }
 
-    private var controlsAutoHideRows: [SettingsSplitRow] {
-        [SettingsSplitRow(id: "auto-hide-controls", title: "Auto-hide controls") {
+    private var playerControlsRows: [SettingsSplitRow] {
+        var rows = [SettingsSplitRow(id: "auto-hide-controls", title: "Auto-hide controls") {
             SettingsMenuRow(title: "Auto-hide controls", value: Text(playback.settings.controlsAutoHide.title)) {
                 Picker("Auto-hide controls", selection: $playback.settings.controlsAutoHide) {
                     ForEach(PlaybackControlsAutoHide.allCases, id: \.self) { Text($0.title).tag($0) }
                 }
             }
-            .settingsSearchAnchor("auto-hide-controls")
+            .settingsSearchAnchor("auto-hide-controls", fallbackFor: playback.settings.controlsAutoHide == .never ? ["auto-hide-delay"] : [])
         }.labeledControl()]
+        if playback.settings.controlsAutoHide != .never {
+            rows.append(SettingsSplitRow(id: "auto-hide-delay", title: "Auto-hide delay") {
+                PlaybackControlsDelayControl(mode: playback.settings.controlsAutoHide)
+                    .accessibilityIdentifier("auto-hide-delay")
+                    .settingsSearchAnchor("auto-hide-delay")
+            }.labeledControl())
+        }
+        #if os(tvOS)
+        rows.append(SettingsSplitRow(id: "show-controls-on-tap", title: "Show and hide controls by tapping the remote") {
+            Toggle("Show and hide controls by tapping the remote", isOn: $playback.settings.showsControlsOnTap)
+                .settingsSearchAnchor("show-controls-on-tap")
+        }.labeledControl())
+        #endif
+        return rows
     }
 
     #if os(tvOS)
@@ -724,7 +738,7 @@ struct PlaybackDetailView: View {
                 [SettingsSplitRow(id: "player", title: section.title) {
                     SettingsControlRows {
                         zoomRow.detail()
-                        ForEach(controlsAutoHideRows) { $0.detail() }
+                        ForEach(playerControlsRows) { $0.detail() }
                         playerTabsLink
                     }
                 }]
@@ -890,6 +904,9 @@ struct PlaybackDetailView: View {
                         }
                     }
                     .settingsSearchAnchor("subtitle-forced-search")
+                    if let subtitleProfileID {
+                        OpenSubtitlesSettingsLink(profileID: subtitleProfileID, enabled: $subtitleBehavior.settings.useOpenSubtitles)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             })
@@ -897,7 +914,7 @@ struct PlaybackDetailView: View {
             rows.append(SettingsSplitRow(
                 id: "subtitle-downloading-unavailable",
                 title: "Downloading subtitles",
-                description: "Connect a Plex, Jellyfin, or Emby server to download subtitles."
+                description: "Add a compatible video source to download subtitles."
             ) {
                 Text("Subtitle downloads are unavailable for this profile.")
                     .focusable()
@@ -979,7 +996,7 @@ struct PlaybackDetailView: View {
                         }
                     }
 
-                    Toggle("Remember audio language per series", isOn: $playback.settings.rememberAudioTrackPerSeries)
+                    Toggle("Remember audio per series", isOn: $playback.settings.rememberAudioTrackPerSeries)
                         .settingsSearchAnchor("remember-audio")
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -988,6 +1005,10 @@ struct PlaybackDetailView: View {
                 SettingsControlRows {
                     LosslessAudioControl()
                         .settingsSearchAnchor("lossless-audio")
+                    #if os(tvOS)
+                    HDMIAudioPassthroughControl()
+                        .settingsSearchAnchor("hdmi-audio-passthrough")
+                    #endif
                     SettingsDescribedControl {
                         Toggle("Identify songs", isOn: $playback.settings.identifySongs)
                     } description: {
@@ -1019,24 +1040,28 @@ struct PlaybackDetailView: View {
         [
             SettingsSplitRow(
                 id: "skip-intervals",
-                title: "Skip Intervals",
+                title: "Jump intervals",
                 description: "How far the remote's left and right buttons jump during playback.",
             ) {
                 SettingsControlRows(nonTVSpacing: 28) {
                     SettingsStepper(
                         options: SkipInterval.allCases,
                         selection: $playback.settings.skipBackwardInterval,
-                        label: "Skip backward",
+                        label: "Jump back",
                         verbatimTitle: { $0.title(locale: locale) }
                     )
                     .settingsSearchAnchor("skip-backward")
                     SettingsStepper(
                         options: SkipInterval.allCases,
                         selection: $playback.settings.skipForwardInterval,
-                        label: "Skip forward",
+                        label: "Jump forward",
                         verbatimTitle: { $0.title(locale: locale) }
                     )
                     .settingsSearchAnchor("skip-forward")
+                    #if os(tvOS)
+                    Toggle("Jump without showing controls", isOn: $playback.settings.jumpWithoutShowingControls)
+                        .settingsSearchAnchor("jump-without-showing-controls")
+                    #endif
                 }
             }
         ]
@@ -1156,21 +1181,24 @@ struct PlaybackDetailView: View {
             },
             SettingsSplitRow(
                 id: "show-up-next-card",
-                title: "Show Up Next card",
-                description: "Jump straight to the next episode.",
+                title: "Show Up Next card"
             ) {
                 SettingsControlRows {
-                    Toggle("Show Up Next card", isOn: $playback.settings.showUpNextCard)
-                        .settingsSearchAnchor(
-                            "show-up-next-card",
-                            fallbackFor: playback.settings.showUpNextCard ? [] : ["up-next-lead"]
-                        )
+                    SettingsDescribedControl {
+                        Toggle("Show Up Next card", isOn: $playback.settings.showUpNextCard)
+                            .settingsSearchAnchor(
+                                "show-up-next-card",
+                                fallbackFor: playback.settings.showUpNextCard ? [] : ["up-next-lead"]
+                            )
+                    } description: {
+                        Text("When the credits start, a card appears to play the next video.")
+                    }
                     if playback.settings.showUpNextCard {
                         SettingsStepper(
                             options: PlaybackSettings.upNextLeadSecondsOptions,
                             selection: $playback.settings.upNextLeadSeconds,
-                            label: "Time before the end", subtitle: "When credits can't be detected",
-                            verbatimTitle: { Duration.seconds($0).formatted(.units(allowed: [.seconds], width: .narrow)) }
+                            label: "Show at least",
+                            title: { "\($0) sec before the end" }
                         ).settingsSearchAnchor("up-next-lead")
                     }
                 }

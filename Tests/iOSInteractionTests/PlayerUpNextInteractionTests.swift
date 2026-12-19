@@ -21,10 +21,8 @@ final class PlayerUpNextInteractionTests: XCTestCase {
         XCTAssertTrue(app.buttons["Open rotation player"].waitForExistence(timeout: 10))
         app.buttons["Open rotation player"].tap()
         XCTAssertTrue(card.waitForExistence(timeout: 25), app.debugDescription)
-        // Let the initial HUD time out before tapping so Pause cannot move out
-        // from under the tap at the end of its first auto-hide interval.
         let pause = app.buttons["Pause"]
-        XCTAssertTrue(pause.waitForNonExistence(timeout: 10))
+        XCTAssertFalse(pause.exists)
         backgroundPoint.tap()
         XCTAssertTrue(pause.waitForExistence(timeout: 3))
         pause.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
@@ -93,12 +91,57 @@ final class PlayerUpNextInteractionTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["rotation-load-count"].wait(for: \.label, toEqual: "Loads 2", timeout: 10))
         XCTAssertTrue(app.staticTexts["gesture-rate"].wait(for: \.label, toEqual: "1.0", timeout: 10))
         XCTAssertTrue(card.waitForNonExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["Pause"].waitForNonExistence(timeout: 8))
+        XCTAssertFalse(app.buttons["Pause"].exists)
         backgroundPoint.tap()
         XCTAssertTrue(app.buttons["Pause"].waitForExistence(timeout: 3))
         app.buttons["Pause"].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Keyboard episode 2"))
             .firstMatch.waitForExistence(timeout: 5), app.debugDescription)
+    }
+
+    func testSkippingCreditsKeepsThePreviewAndNextEpisodeCard() {
+        openPausedPlayer(arguments: ["--up-next-with-preview"])
+        let skip = app.buttons["Skip Credits"]
+        XCTAssertTrue(skip.isHittable)
+        XCTAssertTrue(app.buttons["player-up-next"].isHittable)
+        XCTAssertFalse(skip.frame.intersects(card.frame))
+        skip.tap()
+        XCTAssertTrue(skip.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(card.exists)
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Keyboard episode 1"))
+            .firstMatch.exists)
+        app.buttons["player-up-next"].tap()
+        XCTAssertTrue(app.staticTexts["rotation-load-count"].wait(for: \.label, toEqual: "Loads 2", timeout: 10))
+    }
+
+    func testCancellingUpNextVersionChoiceReturnsToTheSamePausedEpisode() {
+        openPausedPlayer(arguments: ["--version-choice-fixture", "--nested-player-presentation"])
+        app.buttons["player-up-next"].tap()
+        let cancel = app.buttons["version-choice-cancel"]
+        XCTAssertTrue(cancel.waitForExistence(timeout: 5))
+        cancel.tap()
+        XCTAssertTrue(card.waitForExistence(timeout: 5))
+        XCTAssertEqual(app.staticTexts["gesture-rate"].label, "0.0")
+        app.buttons["player-up-next"].tap()
+        XCTAssertTrue(app.buttons["version-choice-next-1080"].waitForExistence(timeout: 5))
+    }
+
+    func testPlaylistMovieCardKeepsItsSlotOnCancelAndPlaysOnSelection() {
+        openPausedPlayer(arguments: ["--version-choice-fixture", "--playlist-up-next"])
+        let next = app.buttons["player-up-next"]
+        XCTAssertTrue(next.label.contains("Playlist movie 2"), next.label)
+        next.tap()
+        let cancel = app.buttons["version-choice-cancel"]
+        XCTAssertTrue(cancel.waitForExistence(timeout: 5))
+        cancel.tap()
+        XCTAssertTrue(card.waitForExistence(timeout: 5))
+        XCTAssertEqual(app.staticTexts["gesture-rate"].label, "0.0")
+        next.tap()
+        let version = app.buttons["version-choice-next-1080"]
+        XCTAssertTrue(version.waitForExistence(timeout: 5))
+        version.tap()
+        XCTAssertTrue(app.staticTexts["rotation-load-count"].wait(for: \.label, toEqual: "Loads 2", timeout: 10))
+        XCTAssertTrue(card.waitForNonExistence(timeout: 5))
     }
 
     func testCardFitsPortraitAtAccessibilityTextSize() {

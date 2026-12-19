@@ -33,6 +33,7 @@ import TraktService
 import SeerService
 import SimklService
 import WetrakrService
+import MDBListService
 import PublicMetaDBService
 import LastFmService
 import AniListService
@@ -134,7 +135,8 @@ public final class AppState {
         let accounts = accountsProviders.navigationAccounts.sorted { $0.id < $1.id }
         guard accountsProviders.hasResolvedAccounts, !accountsProviders.activeProfileAwaitsIdentity,
               !selected.isEmpty, Set(accounts.map(\.id)) == selected else { return nil }
-        return Self.shelfOwner(profile: profilesModel.activeProfile, accounts: accounts)
+        return Self.shelfOwner(profile: profilesModel.activeProfile, accounts: accounts,
+                               trackerScope: accountsProviders.trackerWatchHistory.exportScope)
     }
 
     /// Retire caches for deleted profiles, changed server identities and removed
@@ -146,14 +148,16 @@ public final class AppState {
         return Set(profilesModel.profiles.compactMap { profile in
             let selected = Set(accountsProviders.activeAccountIDs(forProfile: profile.id))
             guard !selected.isEmpty else { return nil }
-            return Self.shelfOwner(profile: profile, accounts: accounts.filter { selected.contains($0.id) })
+            let trackerScope = accountsProviders.trackerWatchHistory(forProfileID: profile.id)?.exportScope
+            return Self.shelfOwner(profile: profile, accounts: accounts.filter { selected.contains($0.id) },
+                                   trackerScope: trackerScope)
         })
     }
 
-    private static func shelfOwner(profile: Profile, accounts: [Account]) -> Data {
+    private static func shelfOwner(profile: Profile, accounts: [Account], trackerScope: String?) -> Data {
         let scope = WatchMutationServerScope(profile: profile, accounts: accounts)
         let identity = scope.persistenceKey + accounts.map { $0.credentialRevision.rawValue.uuidString }.joined()
-        return Data(SHA256.hash(data: Data(identity.utf8)))
+        return Data(SHA256.hash(data: Data((identity + (trackerScope.map { "|tracker:\($0)" } ?? "")).utf8)))
     }
 
     var topShelfViewer: TopShelfPublication.Viewer? {
@@ -327,6 +331,8 @@ public final class AppState {
     @ObservationIgnored
     public var universalWatchlistRefreshGeneration: UInt64 = 0
     @ObservationIgnored
+    public var nativeWatchlistRefreshInFlight: WatchlistReconciler?
+    @ObservationIgnored
     public var universalWatchlistProfileID: String?
     @ObservationIgnored
     public var universalWatchlistRetryScheduler: WatchlistRetryScheduler?
@@ -374,6 +380,7 @@ public final class AppState {
     /// Simkl sync: device-code OAuth + history scrobble. Mirrors Trakt's pattern.
     public let simklService: SimklService
     public let wetrakrService: WetrakrService
+    public let mdbListService: MDBListService
     public let publicMetaDBService: PublicMetaDBService
 
     /// Seerr (Overseerr / Jellyseerr) discovery: backs the Home hero's featured
@@ -424,9 +431,18 @@ public final class AppState {
             crossServerWatchSyncEnabled: { [unowned self] in
                 self.profileSettings.playbackModel.settings.syncWatchAcrossServers
             },
+            trackerOnlyWatchHistory: { [unowned self] in self.profileSettings.playbackModel.settings.trackerOnlyWatchHistory },
+            scopedHistoryOutbox: { [weak self] namespace in
+                guard let self, isActiveProfileAuthorized, accountsProviders.hasResolvedAccounts,
+                      profilesModel.activeNamespace == namespace else { return nil }
+                let scope = accountsProviders.watchMutationServerScope
+                guard accountsProviders.isCurrentWatchMutationServerScope(scope, isPlexIdentityResolved: plexHomeUsers.hasResolvedWatchMutationIdentity) else { return nil }
+                return (scope, watchReconciler)
+            },
             enqueueWatchMutation: { [unowned self] mutation in
                 self.enqueueWatchMutation(mutation)
             },
+            trackerHistoryEdit: { [unowned self] in self.mdbListService.historyEdit(item: $0, watched: $1, at: $2) },
             universalWatchlistEnabled: { [unowned self] in
                 self.runtimeFeatureFlags.isEnabled(.universalWatchlist)
             },
@@ -652,9 +668,14 @@ public final class AppState {
                     idempotencyKey: key, expectedAccountIdentity: identity
                 )
             },
-            applyTrackerPlayback: { [publicMetaDBService] delivery in
-                try await publicMetaDBService.reportPlayback(delivery)
+            applyTrackerPlayback: { [publicMetaDBService, mdbListService] delivery in
+                switch delivery.trackerID {
+                case "publicmetadb": try await publicMetaDBService.reportPlayback(delivery)
+                case "mdblist": try await mdbListService.reportPlayback(delivery)
+                default: throw TrackerPlaybackDeliveryError.unsupportedIdentity
+                }
             },
+            applyTrackerEdit: { [mdbListService] in try await mdbListService.applyHistoryEdit($0) },
             allAccountIDs: { [weak self] in
                 // The set the identity index actually warms and that Home/Search
                 // fan out over — `homeAccounts` (the active accounts, with the
@@ -695,11 +716,13 @@ public final class AppState {
         return WatchStateReconciler(
             store: store,
             applier: applier,
+            permitsSourceHistory: { [store = PlaybackSettingsStore(namespace: trackerNamespace)] in
+                !store.load().trackerOnlyWatchHistory
+            },
             onPersistenceFailure: {
                 PlozzLog.app.error("Durable watch outbox write failed")
             },
             onServerStateApplied: { [weak self] mutation in
-                guard let refresh = MediaItemMutation(confirmedWatchMutation: mutation) else { return }
                 Task { @MainActor in
                     guard let self, self.profilesModel.activeProfileID == profileID else { return }
                     if let scope = mutation.serverScope {
@@ -709,7 +732,13 @@ public final class AppState {
                             )
                         } catch { return }
                     }
-                    refresh.post()
+                    mutation.postConfirmedWatchRefresh()
+                }
+            },
+            onTrackerHistoryChanged: { [weak self] in
+                Task { @MainActor in
+                    guard let self, self.profilesModel.activeProfileID == profileID else { return }
+                    self.accountsProviders.trackerWatchHistory.requestRefresh()
                 }
             },
             automaticRetryAllowed: { [weak self] in
@@ -728,6 +757,14 @@ public final class AppState {
     public func drainWatchOutbox() {
         let reconciler = watchReconciler
         Task { await reconciler.drain() }
+    }
+
+    func makeMDBListHistoryImport() -> TrackerHistoryImportSession {
+        makeTrackerHistoryImport(mdbListService)
+    }
+
+    func makeMDBListHistoryTransfer() -> TrackerHistoryImportSession {
+        makeTrackerHistoryImport(mdbListService, purpose: .transfer)
     }
 
     func makeWetrakrHistoryImport() -> TrackerHistoryImportSession {
@@ -754,9 +791,11 @@ public final class AppState {
         makeTrackerHistoryImport(malService)
     }
 
-    private func makeTrackerHistoryImport(_ tracker: any TrackerHistoryReading) -> TrackerHistoryImportSession {
+    private func makeTrackerHistoryImport(
+        _ tracker: any TrackerHistoryReading, purpose: TrackerHistoryImportSession.Purpose = .enrollment
+    ) -> TrackerHistoryImportSession {
         return accountsProviders.makeTrackerHistoryImportSession(
-            tracker: tracker, reconciler: watchReconciler, syncStore: durableLocalStateStore,
+            tracker: tracker, purpose: purpose, reconciler: watchReconciler, syncStore: durableLocalStateStore,
             index: { [identityIndex] in identityIndex.identitySnapshotStore.current },
             isPlexIdentityResolved: { [weak self] in self?.plexHomeUsers.hasResolvedWatchMutationIdentity(forAccountID: $0) ?? false },
             isAuthorized: { [weak self] in
@@ -786,7 +825,7 @@ public final class AppState {
     }
 
     private var historySyncReaders: [any TrackerHistorySyncReading] {
-        [publicMetaDBService, traktService, wetrakrService, simklService, anilistService, malService]
+        [publicMetaDBService, traktService, wetrakrService, mdbListService, simklService, anilistService, malService]
     }
 
     func setWatchRetryActive(_ active: Bool) {
@@ -833,8 +872,8 @@ public final class AppState {
     /// coordinator and player use so every watch fans out to all servers + Trakt and
     /// survives relaunch.
     public func enqueueWatchMutation(_ mutation: WatchMutation) {
-        let mutation = mutation.bindingServerScope(accountsProviders.watchMutationServerScope)
         let reconciler = watchReconciler
+        let mutation = reconciler.preparingSourceDelivery(mutation.bindingServerScope(accountsProviders.watchMutationServerScope))
         Task {
             await reconciler.enqueue(mutation)
             await reconciler.drain()
@@ -852,6 +891,7 @@ public final class AppState {
         let serverScope = accountsProviders.watchMutationServerScope
         let initialSnapshot = identityIndex.identitySnapshotStore.current
         let trackerConnectionID = publicMetaDBService.playbackConnectionID
+        let mdbListAdmission = mdbListService.historyActivationID
         let isCurrent: @MainActor @Sendable () -> Bool = { [weak self] in
             guard let self else { return false }
             return self.profilesModel.activeProfileID == profileID
@@ -859,13 +899,17 @@ public final class AppState {
                 && self.accountsProviders.watchMutationServerScope == serverScope
         }
         return WatchOutboxBridge(
-            beginLiveSession: { accountID, itemID in
+            beginLiveSession: { accountID, item in
+                if isCurrent(), !PlaybackSettingsStore(namespace: namespace).load().trackerOnlyWatchHistory,
+                   let viewer = serverScope.accounts.first(where: { $0.accountID == accountID }) {
+                    ContinueWatchingOrigin.record(item, viewer: viewer, namespace: namespace)
+                }
                 Task {
-                    await reconciler.beginLiveSession(accountID: accountID, itemID: itemID, serverScope: serverScope)
+                    await reconciler.beginLiveSession(accountID: accountID, itemID: item.id, serverScope: serverScope)
                 }
             },
             finishPlayback: { [weak self] accountID, itemID, percent, mutation, item in
-                let mutation = mutation?.bindingServerScope(serverScope)
+                let mutation = mutation.map { reconciler.preparingSourceDelivery($0.bindingServerScope(serverScope)) }
                 if isCurrent() {
                     self?.publishOptimisticWatchState(
                         itemID: itemID, mutation: mutation, watchedPercent: percent, item: item
@@ -878,7 +922,7 @@ public final class AppState {
                 }
             },
             checkpoint: { mutation in
-                let mutation = mutation.bindingServerScope(serverScope)
+                let mutation = reconciler.preparingSourceDelivery(mutation.bindingServerScope(serverScope))
                 Task {
                     await reconciler.enqueue(mutation)
                     await reconciler.drain()
@@ -894,12 +938,10 @@ public final class AppState {
                 return snapshot.sourceRefs(for: item)
             },
             trackerPlayback: { sample in
-                guard let trackerConnectionID else { return }
+                guard trackerConnectionID != nil || mdbListAdmission != nil else { return }
                 Task {
-                    if await reconciler.enqueueTrackerPlayback(TrackerPlaybackDelivery(
-                        sample: sample, trackerID: "publicmetadb",
-                        connectionID: trackerConnectionID, serverScope: serverScope
-                    )) { await reconciler.drain() }
+                    await reconciler.reportPlaybackSample(sample, serverScope: serverScope,
+                                                          publicMetaDB: trackerConnectionID, mdbList: mdbListAdmission)
                 }
             },
             endWithoutProgress: { accountID, itemID in
@@ -917,8 +959,8 @@ public final class AppState {
     /// Synchronous shell actions only; ordinary player callbacks use their captured
     /// `makePlaybackWatchBridge()` instead of resolving the current viewer here.
     public func finishLiveWatchSession(accountID: String?, itemID: String, watchedPercent: Double, mutation: WatchMutation?, item: MediaItem? = nil) {
-        let mutation = mutation?.bindingServerScope(accountsProviders.watchMutationServerScope)
         let reconciler = watchReconciler
+        let mutation = mutation.map { reconciler.preparingSourceDelivery($0.bindingServerScope(accountsProviders.watchMutationServerScope)) }
         // (a) Index state captured at the moment of stop — the value the fan-out
         // actually saw. If crossServer=0 here, the index never warmed a union for
         // any title, so the stop's targets could only be origin-only.
@@ -947,7 +989,8 @@ public final class AppState {
     ///    looks untouched" bug. `watchedPercent` (0...100) becomes the `0...1`
     ///    fraction `PosterCardView` reads.
     private func publishOptimisticWatchState(itemID: String, mutation: WatchMutation?, watchedPercent: Double, item: MediaItem? = nil) {
-        guard let mutation else { return }
+        guard let mutation, !mutation.targets.isEmpty,
+              !profileSettings.playbackModel.settings.trackerOnlyWatchHistory else { return }
         var ids = Set(mutation.targets.map(\.itemID))
         ids.insert(itemID)
         // Account-scope the optimistic post to the exact (account,item) copies the
@@ -984,6 +1027,12 @@ public final class AppState {
             self?.profilesModel.activeProfile.needsSetup == false
         }
     )
+
+    /// Coordinates non-critical post-launch background work until Home's
+    /// initial live rows settle (or a bounded fallback timer expires).
+    @ObservationIgnored public let startupBackgroundWorkGate: StartupBackgroundWorkGate
+    @ObservationIgnored private var isBootstrapping = false
+    @ObservationIgnored private nonisolated(unsafe) var deferredBootstrapTasks: [Task<Void, Never>] = []
 
     /// App-lifetime main-thread responsiveness probe (dev-only; nil unless
     /// `PLZXMEM=1`). Held so it lives as long as the app state.
@@ -1307,15 +1356,18 @@ public final class AppState {
         traktService: TraktService? = nil,
         simklService: SimklService? = nil,
         wetrakrService: WetrakrService? = nil,
+        mdbListService: MDBListService? = nil,
         seerService: SeerService? = nil,
         anilistService: AniListService? = nil,
         malService: MALService? = nil,
         lastfmService: LastFmService? = nil,
         runtimeFeatureFlags: RuntimeFeatureFlags = .buildDefault,
         appAdmissionStore: any AppAdmissionStoring = AppAdmissionStore(),
-        setupCheckpoints: ProfileSetupCheckpointStore = .init()
+        setupCheckpoints: ProfileSetupCheckpointStore = .init(),
+        startupBackgroundWorkGate: StartupBackgroundWorkGate? = nil
     ) {
         self.setupCheckpoints = setupCheckpoints
+        self.startupBackgroundWorkGate = startupBackgroundWorkGate ?? StartupBackgroundWorkGate()
         self.appAdmission = AppAdmissionModel(store: appAdmissionStore)
         let resolvedAccountStore = accountStore ?? Self.makeDefaultAccountStore()
         let resolvedDurableLocalStateStore: DurableLocalStateStore?
@@ -1502,6 +1554,7 @@ public final class AppState {
         // Seed other trackers with the same profile namespace.
         self.simklService = simklService ?? SimklServiceFactory.make(namespace: ns)
         self.wetrakrService = wetrakrService ?? WetrakrServiceFactory.make(namespace: ns)
+        self.mdbListService = mdbListService ?? MDBListServiceFactory.make(namespace: ns)
         self.publicMetaDBService = PublicMetaDBService(namespace: ns)
         self.ratingsProvider = ratingsProvider ?? RatingsServiceFactory.make()
         // Seerr uses ONE shared household connection (user-independent Keychain);
@@ -1547,6 +1600,8 @@ public final class AppState {
         // media-share preferred-keys hook now that `self` is fully initialized.
         // These keep Plex-home-user and media-share state out of the hub while
         // preserving exact resolution behavior.
+        accountsProviders.activePlaybackSettings = { [weak self] in self?.profileSettings.playbackModel }
+        accountsProviders.trackerLibraryIndex = identityIndex.identitySnapshotStore
         accountsProviders.tokenResolver = { [weak self] accountID in
             self?.plexHomeUsers.resolvedToken(for: accountID)
         }
@@ -1566,7 +1621,11 @@ public final class AppState {
             self?.universalWatchlistProfileID = nil
             self?.universalWatchlistRetryScheduler = nil
             self?.universalWatchlistShouldResumeAuthentication = true
-            Task { await self?.prepareUniversalWatchlist() }
+            // During launch bootstrap, `prepareMediaAliasLedger()` owns the
+            // single initial `prepareUniversalWatchlist()` call.
+            if self?.isBootstrapping != true {
+                Task { await self?.prepareUniversalWatchlist() }
+            }
         }
         accountsProviders.onActiveAccountsChanged = { [weak self] resolved, accounts in
             self?.plexHomeUsers.activeAccountsDidChange()
@@ -1675,6 +1734,8 @@ public final class AppState {
                 session: context.session,
                 accountID: context.accountID,
                 credentialRevision: context.credentialRevision,
+                localMediaContext: context.localMediaContext, trackerWatchHistory: context.trackerWatchHistory,
+                durableStore: durableLocalStateStore,
                 interactiveHTTP: URLSessionHTTPClient(session: .plozzInteractive),
                 hybridEngineEnabled: HybridPlayback.enabled
             )
@@ -1689,6 +1750,7 @@ public final class AppState {
                 accountID: context.accountID,
                 credentialRevision: context.credentialRevision,
                 localMediaContext: context.localMediaContext,
+                trackerWatchHistory: context.trackerWatchHistory,
                 durableStore: durableLocalStateStore,
                 interactiveHTTP: URLSessionHTTPClient(session: .plozzInteractive),
                 hybridEngineEnabled: HybridPlayback.enabled,
@@ -1717,10 +1779,21 @@ public final class AppState {
         } catch {
             PlozzLog.auth.error("Credential recovery failed; incomplete shares remain hidden")
         }
+        isBootstrapping = true
         accountsProviders.reloadAccounts()
+        isBootstrapping = false
+        deferredBootstrapTasks.forEach { $0.cancel() }
+        deferredBootstrapTasks.removeAll()
+        startupBackgroundWorkGate.armFallbackTimerIfNeeded()
         // Self-heal any stale server names (older accounts stored the placeholder
-        // provider name instead of the server's real name). Shared with iOS.
-        accountsProviders.refreshServerNames()
+        // provider name instead of the server's real name). Deferred until Home's
+        // initial live rows settle (or the fallback timer fires).
+        deferredBootstrapTasks.append(Task(priority: .utility) { @MainActor [weak self] in
+            guard let self else { return }
+            await self.startupBackgroundWorkGate.waitUntilReleased()
+            guard !Task.isCancelled else { return }
+            self.accountsProviders.refreshServerNames()
+        })
         accountsProviders.refreshProfilePhotos()
         PlozzLog.boot("bootstrap accountsProviders.accounts=\(accountsProviders.accounts.count) activeIDs=\(accountsProviders.activeAccountIDs.count)")
         // Only a trusted automatic sign-in skips the normal profile/PIN gates.
@@ -1744,14 +1817,23 @@ public final class AppState {
             service: self.seerService, profiles: profilesModel,
             accounts: accountsProviders, plex: plexHomeUsers
         )
-        Task { [seerService] in
+        // The reachability probe waits until Home's initial live rows settle
+        // (or the startup fallback expires) so it does not compete with Home.
+        deferredBootstrapTasks.append(Task(priority: .utility) { @MainActor [weak self, seerService] in
+            guard let self else { return }
+            await self.startupBackgroundWorkGate.waitUntilReleased()
+            guard !Task.isCancelled else { return }
             await seerService.refreshStatus()
-        }
+        })
 
         // Bring up CloudKit config auto-sync (no-op unless the Sync & Setup flag is
         // on) and start observing local config changes to publish them.
         for tracker in historySyncReaders {
             accountsProviders.bindTrackerHistorySync(tracker, store: durableLocalStateStore)
+        }
+        accountsProviders.bindTrackerWatchHistory(historySyncReaders) { [weak self] in
+            guard let self else { return false }
+            return trackersAreScopedToActiveProfile && isActiveProfileAuthorized
         }
         self.traktService.onConnectionAvailable = { [weak self] in
             Task { await self?.resumeUniversalWatchlistAuthentication() }
@@ -1761,6 +1843,29 @@ public final class AppState {
                 guard let self, let destination = self.wetrakrService.watchlistDestination else { return }
                 await self.trackerWatchlistConnectionChanged(destination: destination)
             }
+        }
+        self.mdbListService.trackingViewerScope = { [weak self] in self?.accountsProviders.watchMutationServerScope }
+        self.mdbListService.permitsTracking = { [weak self] in
+            guard let self else { return false }
+            return self.trackersAreScopedToActiveProfile && self.isActiveProfileAuthorized
+                && !self.profilesModel.activeProfile.isKids && self.profilesModel.activeNamespace == self.mdbListService.namespace
+        }
+        self.mdbListService.onConnectionChanged = { [weak self] in
+            Task { await self?.trackerWatchlistRegistrationChanged() }
+        }
+        self.mdbListService.makeHistoryExport = { [weak self] in
+            guard let self, let store = self.durableLocalStateStore else { throw TrackerHistorySyncError.unavailable }
+            let source = self.accountsProviders.makeTrackerHistoryExportSource(
+                reconciler: self.watchReconciler,
+                isPlexIdentityResolved: { [weak self] in self?.plexHomeUsers.hasResolvedWatchMutationIdentity(forAccountID: $0) ?? false },
+                isAuthorized: self.mdbListService.permitsTracking
+            )
+            return try self.mdbListService.makeHistoryExportSession(source: source, store: store)
+        }
+        self.mdbListService.resolveTrackingEpisode = { [weak self] series, season, episode in
+            try await self?.publicMetaDBService.resolveEpisodeIdentity?(
+                .init(tmdbID: series, mediaType: .tv, season: season, episode: episode)
+            )
         }
         self.publicMetaDBService.resolveEpisodeIdentity = { [weak self] content in
             guard let self else { throw CancellationError() }
@@ -1876,9 +1981,16 @@ public final class AppState {
               )?.bindingServerScope(accountsProviders.watchMutationServerScope) else { return }
         mutation.id = result.id
         mutation.capturedAt = result.reportedAt
+        if mutation.played == true {
+            mutation.trackerEdit = mdbListService.historyEdit(item: result.item, watched: true, at: result.reportedAt)
+        }
         let identity = externalPlaybackContext().identity
         guard try await result.enqueue(mutation, using: watchReconciler),
               externalPlaybackContext().identity == identity else { return }
+        guard !result.trackerOnlyWatchHistory, !profileSettings.playbackModel.settings.trackerOnlyWatchHistory else { return }
+        if let viewer = mutation.serverScope?.accounts.first(where: { $0.accountID == result.item.sourceAccountID }) {
+            ContinueWatchingOrigin.record(result.item, viewer: viewer, namespace: profilesModel.activeNamespace, now: result.reportedAt)
+        }
         publishOptimisticWatchState(
             itemID: result.item.id, mutation: mutation, watchedPercent: result.watchedPercent, item: result.item
         )
@@ -1928,15 +2040,10 @@ public final class AppState {
     public func didAuthenticate(_ session: UserSession, activateIPTVAccount: Bool = false) -> Bool {
         let isFirstRun: Bool
         let registration: AccountRegistration
-        let newPlexAccountIDs: [String]
         do {
             try accountsProviders.beginSourceAuthentication()
             isFirstRun = try accountsProviders.beginsFirstRun(adding: session.server.provider)
             registration = try accountsProviders.accountStore.registerAuthenticatedSession(session)
-            if registration.account.server.provider == .plex,
-               try accountsProviders.needsPlexConnectionDecision(for: registration.account.id) {
-                newPlexAccountIDs = [registration.account.id]
-            } else { newPlexAccountIDs = [] }
             if registration.account.server.provider != .iptv || registration.previousAccount == nil || activateIPTVAccount {
                 try accountsProviders.connectAuthenticatedSource(registration.account)
                 if registration.account.server.provider == .iptv { profileSettings.navigationStyleModel.showsLiveTV = true }
@@ -1950,8 +2057,7 @@ public final class AppState {
             session: session,
             account: registration.account,
             previousAccount: registration.previousAccount,
-            isFirstRun: isFirstRun,
-            newPlexAccountIDs: newPlexAccountIDs
+            isFirstRun: isFirstRun
         )
         if registration.account.server.provider == .iptv,
            registration.previousAccount == nil || activateIPTVAccount {
@@ -1968,8 +2074,7 @@ public final class AppState {
         session: UserSession,
         account: Account,
         previousAccount: Account?,
-        isFirstRun: Bool,
-        newPlexAccountIDs: [String] = []
+        isFirstRun: Bool
     ) {
         let completesAdditionalIdentity =
             (account.server.provider.usesMediaBrowserAPI || account.server.provider == .silo)
@@ -2005,7 +2110,7 @@ public final class AppState {
         }
         pendingLibrarySelectionAccountIDs = [account.id]
         pendingPlexUserApplyToAccountIDs = session.server.provider == .plex ? [account.id] : []
-        finishAuthentication(session: session, isFirstRun: isFirstRun, newPlexAccountIDs: newPlexAccountIDs)
+        finishAuthentication(session: session, isFirstRun: isFirstRun)
     }
 
     /// Batch sibling of `didAuthenticate` for a multi-server Plex sign-in: adds
@@ -2018,15 +2123,11 @@ public final class AppState {
 
         let isFirstRun: Bool
         var addedIDs: [String] = []
-        var newPlexAccountIDs: [String] = []
         do {
             try accountsProviders.beginSourceAuthentication()
             isFirstRun = try accountsProviders.beginsFirstRun(adding: .plex)
             for session in sessions {
                 let registration = try accountsProviders.accountStore.registerAuthenticatedSession(session)
-                if try accountsProviders.needsPlexConnectionDecision(for: registration.account.id) {
-                    newPlexAccountIDs.append(registration.account.id)
-                }
                 clearRemovalTombstone(for: registration.account.id)
                 accountsProviders.didAuthenticateLocally(accountID: registration.account.id)
                 if let previousAccount = registration.previousAccount,
@@ -2051,15 +2152,13 @@ public final class AppState {
         }
         pendingLibrarySelectionAccountIDs = addedIDs
         pendingPlexUserApplyToAccountIDs = addedIDs
-        finishAuthentication(session: first, isFirstRun: isFirstRun, newPlexAccountIDs: newPlexAccountIDs)
+        finishAuthentication(session: first, isFirstRun: isFirstRun)
         return true
     }
 
     /// An empty profile must choose its own Plex viewer even for a known server.
     /// Ordinary reauthentication restores the existing connections unchanged.
-    private func finishAuthentication(
-        session: UserSession, isFirstRun: Bool, newPlexAccountIDs: [String]
-    ) {
+    private func finishAuthentication(session: UserSession, isFirstRun: Bool) {
         let isFirstRun = isFirstRun && !isConnectingFirstProfileSource
         // A media share exposes exactly one browsable "library" (its root
         // folder), so the "choose your libraries" opt-out step is pure friction —
@@ -2078,7 +2177,7 @@ public final class AppState {
         }
         if session.server.provider == .plex {
             preparePlexSource(
-                accountIDs: isConnectingFirstProfileSource ? pendingPlexUserApplyToAccountIDs : newPlexAccountIDs,
+                accountIDs: pendingPlexUserApplyToAccountIDs,
                 isFirstRun: isFirstRun, seedName: session.userName, seedAvatar: session.avatarURL?.absoluteString
             )
         } else {
@@ -2097,7 +2196,9 @@ public final class AppState {
         let owner = isConnectingFirstProfileSource ? firstProfileSource : nil
         let visit = profileFlow.setupVisit
         let pageVisit = onboardingVisit
-        let request = plexHomeUsers.beginOnboarding(accountIDs: accountIDs, forNewProfile: owner != nil)
+        let intent: PlexHomeUsersModel.OnboardingIntent = owner != nil ? .profileSetup
+            : accountSetupOriginProfileID == profilesModel.activeProfileID ? .addSource : .restoreConnections
+        let request = plexHomeUsers.beginOnboarding(accountIDs: accountIDs, intent: intent)
         Task { [weak self] in
             guard let self else { return }
             do {
@@ -2214,7 +2315,9 @@ public final class AppState {
     }
 
     @discardableResult
-    public func selectPlexUserDuringOnboarding(_ user: PlexHomeUser, addAllProfiles: Bool = false) -> Bool {
+    public func selectPlexUserDuringOnboarding(
+        _ user: PlexHomeUser, addAllProfiles: Bool = false, profileChoices: [String: String] = [:]
+    ) -> Bool {
         let stageOwner = isConnectingFirstProfileSource ? firstProfileSource?.id : nil
         guard let pending = plexHomeUsers.pendingPlexUserSelection else { return false }
         if let stageOwner {
@@ -2222,7 +2325,7 @@ public final class AppState {
             guard Set(validatedPlexAccounts(refs, for: stageOwner, visit: profileFlow.setupVisit).map(\.id))
                     == Set(pending.applyToAccountIDs) else { return false }
         }
-        guard plexHomeUsers.selectOnboardingUser(user, addAllProfiles: addAllProfiles),
+        guard plexHomeUsers.selectOnboardingUser(user, addAllProfiles: addAllProfiles, profileChoices: profileChoices),
               let profileID = plexHomeUsers.importedOnboardingProfileID(for: user) else { return false }
         profileFlow.switchProfileForPlexOnboarding(to: profileID) { [weak self] in
             guard let self, plexHomeUsers.pendingPlexUserSelection?.id == pending.id,
@@ -2233,8 +2336,8 @@ public final class AppState {
         return true
     }
 
-    public func importPlexHomeProfilesDuringOnboarding() -> PlexHomeProfileImportResult {
-        plexHomeUsers.importOnboardingProfiles()
+    public func importPlexHomeProfilesDuringOnboarding(profileChoices: [String: String] = [:]) -> PlexHomeProfileImportResult {
+        plexHomeUsers.importOnboardingProfiles(profileChoices: profileChoices)
     }
 
     private func finishPlexUserOnboarding(
@@ -3205,16 +3308,12 @@ public final class AppState {
     /// await this before preparing the watchlist.
     /// The namespace every tracker is currently pointed at, once scoped.
     /// `.some(nil)` is a real value — the default profile uses a `nil` namespace.
-    @ObservationIgnored private var trackerScopedNamespace: String??
+    private let trackerScope = TrackerViewerScope()
 
     /// The profile AND Plex identity the index was last flushed for. See
     /// `updateTraktForActiveProfile()` — re-scoping to the SAME viewer must not
     /// throw the library index away, but switching Plex user must.
     @ObservationIgnored private var indexScopeKey: String?
-
-    /// The Plex identity the trackers were last scoped for, so switching
-    /// "watching as" re-scopes even though the profile hasn't changed.
-    @ObservationIgnored private var trackerScopedIdentityGeneration: Int?
 
     /// See `UniversalWatchlistHost.ensureTrackersScopedToActiveProfile()`.
     public var trackersAreScopedToActiveProfile: Bool {
@@ -3224,9 +3323,9 @@ public final class AppState {
         // returned — leaving Home, Continue Watching and the watchlist showing
         // the PREVIOUS user's world until the viewer switched profiles away and
         // back, which is the only thing that moved the namespace.
-        guard let scoped = trackerScopedNamespace else { return false }
+        guard let scoped = trackerScope.namespace else { return false }
         return scoped == profilesModel.activeNamespace
-            && trackerScopedIdentityGeneration == plexHomeUsers.plexIdentityGeneration
+            && trackerScope.identityGeneration == plexHomeUsers.plexIdentityGeneration
     }
 
     public func ensureTrackersScopedToActiveProfile() async {
@@ -3239,7 +3338,11 @@ public final class AppState {
         trackerProfileGeneration &+= 1
         let generation = trackerProfileGeneration
         let identityGeneration = plexHomeUsers.plexIdentityGeneration
-        trackerScopedNamespace = nil
+        let changedViewer = !trackersAreScopedToActiveProfile
+        if changedViewer {
+            trackerScope.namespace = nil
+            accountsProviders.trackerWatchHistory.requestRefresh()
+        }
         // Only a real change of WHO IS WATCHING invalidates the library index.
         // This runs on every profile-flow event and on every watchlist prepare,
         // and flushing the index cancels the library scan that was filling it —
@@ -3281,6 +3384,8 @@ public final class AppState {
         guard generation == trackerProfileGeneration else { return }
         await wetrakrService.setActiveProfile(namespace: ns)
         guard generation == trackerProfileGeneration else { return }
+        await mdbListService.setActiveProfile(namespace: ns)
+        guard generation == trackerProfileGeneration else { return }
         await publicMetaDBService.refreshStatus()
         guard generation == trackerProfileGeneration else { return }
         await seerService.setActiveProfile(namespace: ns)
@@ -3291,8 +3396,9 @@ public final class AppState {
         guard generation == trackerProfileGeneration else { return }
         await lastfmService.setActiveProfile(namespace: ns)
         guard generation == trackerProfileGeneration else { return }
-        trackerScopedNamespace = .some(ns)
-        trackerScopedIdentityGeneration = identityGeneration
+        trackerScope.namespace = .some(ns)
+        trackerScope.identityGeneration = identityGeneration
+        if changedViewer { accountsProviders.trackerWatchHistory.requestRefresh() }
         Task { await self.synchronizeTrackerHistoryOnForeground() }
         // Refill what the reset emptied, now that the trackers are actually
         // scoped to this viewer. Last, not inline with the reset: an index warmed

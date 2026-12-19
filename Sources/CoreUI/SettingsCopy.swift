@@ -8,6 +8,7 @@ import Foundation
 /// verbatim, so copy typed as `String` is invisible to both the String Catalog and
 /// the compiler's string extraction, and would silently stay English.
 public enum SettingsCopy {
+    public static let trailersAndThemeMusic: LocalizedStringResource = "Trailers & theme music"
     public static let sources: LocalizedStringResource = "Sources"
     public static let addSource: LocalizedStringResource = "Add Source"
     public static let tvSources: LocalizedStringResource = "TV Sources"
@@ -43,6 +44,7 @@ public enum SettingsCopy {
         "Send recent activity, search, playback and connection diagnostics, and your message to the developer through Sentry."
 
     public static let diagnosticsMessage: LocalizedStringResource = "Message (required)"
+    public static let diagnosticsPrompt: LocalizedStringResource = "What went wrong? What led up to it?"
     public static let diagnosticsDescriptionRequired: LocalizedStringResource = "Add a short description of what happened."
 
     // MARK: - Scope headers

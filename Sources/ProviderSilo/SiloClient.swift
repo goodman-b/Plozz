@@ -299,6 +299,7 @@ actor SiloClient {
     ) async throws -> (Data, HTTPURLResponse) {
         try checkBrowseCooldown(path)
         try await admitBackgroundRead(method: endpoint.method)
+        if endpoint.method != .get { try await WatchMutationDeliveryAuthorization.check() }
         try Task.checkCancellation()
         _ = try currentCredential()
         try checkBrowseCooldown(path)
@@ -338,6 +339,16 @@ actor SiloClient {
                 return value
             }.joined(separator: ",")
             HandoffDiagnostics.emit("silo api rejected operation=\(operation) status=\(result.1.statusCode) problem=\(safeCode) fields=\(fields)")
+            if (path == "/catalog/filters/search" || path == "/catalog/query"),
+               result.1.statusCode == 405 || result.1.statusCode == 501 {
+                throw AppError.notFound
+            }
+            // A server can lack just this facet rather than the whole route.
+            if path == "/catalog/filters/search", result.1.statusCode == 422,
+               problem?.errors?.count == 1, problem?.errors?.first?.location == "query.facet",
+               problem?.errors?.first?.code == "invalid_enum" {
+                throw AppError.notFound
+            }
             if result.1.statusCode == 403,
                problem?.type == "https://siloserver.org/docs/api/v2/problems/profile_verification_required" {
                 throw AppError.profilePINRequired(accountID: accountID, revision: revision)

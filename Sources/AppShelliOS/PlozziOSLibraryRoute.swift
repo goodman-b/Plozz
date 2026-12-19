@@ -103,12 +103,14 @@ struct PlozziOSLibraryDestinationView: View {
                     sourceAccountID: route.accountID,
                     browseScope: route.browseScope,
                     settingsNamespace: appModel.profiles.activeNamespace,
-                    presentation: appModel.settings.libraryPresentation
+                    presentation: appModel.settings.libraryPresentation,
+                    pendingWatchMutations: { [weak appModel] in await appModel?.pendingWatchMutations() ?? [] }
                 ),
                 title: title,
                 provider: provider,
                 settings: appModel.settings,
-                scanStatus: appModel.shareScanStatus
+                scanStatus: appModel.shareScanStatus,
+                libraryKey: route.browseScope == .library ? route.accountID.map { "\($0):\(route.containerID)" } : nil
             )
         } else {
             ContentUnavailableView(

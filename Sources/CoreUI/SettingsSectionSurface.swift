@@ -21,13 +21,56 @@ public enum MobileSettingsMetrics {
     public static let groupCornerRadius: CGFloat = 26
     public static let rowInset: CGFloat = 16
     public static let rowVerticalInset: CGFloat = 10
+    static let multilineActionInset: CGFloat = 16
     public static let descriptionBottomInset: CGFloat = 12
     public static let controlVerticalInset: CGFloat = 4
+    static let controlContentInset = descriptionBottomInset - controlVerticalInset
     public static let rowMinHeight: CGFloat = 52
     public static let previewGridInset: CGFloat = 8
     public static let previewCardInset: CGFloat = 8
     public static let previewCardCornerRadius = groupCornerRadius - previewGridInset
     public static let previewContentCornerRadius = previewCardCornerRadius - previewCardInset
+}
+
+// A control's own inset can be nested inside a label or a described row.
+// The guide propagates through those wrappers to the group's layout.
+private enum SettingsControlPadding: AlignmentID {
+    static func defaultValue(in dimensions: ViewDimensions) -> CGFloat { dimensions[.top] }
+    static let alignment = VerticalAlignment(Self.self)
+}
+
+extension View {
+    func settingsControlOwnsPadding() -> some View {
+        alignmentGuide(SettingsControlPadding.alignment) { $0[.top] }
+    }
+
+    func settingsControlContentPadding() -> some View {
+        padding(.vertical, MobileSettingsMetrics.controlContentInset)
+            .settingsControlOwnsPadding()
+    }
+}
+
+private enum MobileSettingsRowLayout: Layout {
+    case group, action, customInsets
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let row = subviews[0].dimensions(in: ProposedViewSize(width: proposal.width, height: nil))
+        // A centered chevron or selection number can sit a few points off
+        // the title's baseline. Only count a gap large enough for another line.
+        let multiline = row[.lastTextBaseline] - row[.firstTextBaseline] >= 8
+            && row[explicit: SettingsControlPadding.alignment] == nil
+        let inset: CGFloat = switch self {
+        case .group: multiline ? MobileSettingsMetrics.descriptionBottomInset : MobileSettingsMetrics.controlVerticalInset
+        case .action: multiline ? MobileSettingsMetrics.multilineActionInset : MobileSettingsMetrics.rowVerticalInset
+        case .customInsets: 0
+        }
+        return CGSize(width: row.width, height: max(MobileSettingsMetrics.rowMinHeight, row.height + 2 * inset))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews[0].place(at: CGPoint(x: bounds.midX, y: bounds.midY), anchor: .center,
+                          proposal: ProposedViewSize(width: bounds.width, height: nil))
+    }
 }
 
 struct SettingsRowTitleAnchorKey: PreferenceKey {
@@ -65,15 +108,15 @@ private struct SettingsRowSeparator: View {
 
 private struct SettingsActionRowStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .plozzForeground(.primary)
-            .environment(\.settingsRowIsDestructive, configuration.role == .destructive)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, MobileSettingsMetrics.rowInset)
-            .padding(.vertical, MobileSettingsMetrics.rowVerticalInset)
-            .frame(minHeight: MobileSettingsMetrics.rowMinHeight)
-            .contentShape(Rectangle())
-            .opacity(configuration.isPressed ? 0.7 : 1)
+        MobileSettingsRowLayout.action {
+            configuration.label
+                .plozzForeground(.primary)
+                .environment(\.settingsRowIsDestructive, configuration.role == .destructive)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, MobileSettingsMetrics.rowInset)
+        }
+        .contentShape(Rectangle())
+        .opacity(configuration.isPressed ? 0.7 : 1)
     }
 }
 #endif
@@ -137,26 +180,151 @@ public extension View {
 }
 
 #if os(iOS)
-/// Keeps the minimum target inside the native menu trigger, including its empty space.
-public struct SettingsControlMenu<Content: View, Label: View>: View {
-    private let content: Content
-    private let label: Label
+/// Only the value participates in the system menu transition. Forward taps
+/// elsewhere in this row to the same native control, not to the List cell.
+private struct SettingsMenuActivation: UIViewRepresentable {
+    let valueFrame: CGRect
 
-    public init(@ViewBuilder content: () -> Content, @ViewBuilder label: () -> Label) {
+    final class Target: UIView {
+        var valueFrame = CGRect.zero
+
+        override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+            !valueFrame.isEmpty && bounds.contains(point) && !valueFrame.contains(point)
+        }
+
+        @objc func activateMenu() {
+            let center = CGPoint(x: valueFrame.midX, y: valueFrame.midY)
+            guard let window, bounds.contains(center),
+                  let control = window.hitTest(convert(center, to: window), with: nil) as? UIControl,
+                  control.showsMenuAsPrimaryAction, control.isEnabled,
+                  bounds.insetBy(dx: -1, dy: -1).contains(convert(control.bounds, from: control)) else { return }
+            control.performPrimaryAction()
+        }
+    }
+
+    func makeUIView(context: Context) -> Target {
+        let target = Target()
+        target.addGestureRecognizer(UITapGestureRecognizer(target: target, action: #selector(Target.activateMenu)))
+        return target
+    }
+
+    func updateUIView(_ target: Target, context: Context) {
+        target.valueFrame = valueFrame
+        target.isUserInteractionEnabled = context.environment.isEnabled
+    }
+}
+
+private struct MenuValueBounds: PreferenceKey {
+    static var defaultValue: Anchor<CGRect>? { nil }
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        value = nextValue() ?? value
+    }
+}
+
+private struct SettingsMenuContentStyle: LabeledContentStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        LabeledContent {
+            configuration.content.anchorPreference(key: MenuValueBounds.self, value: .bounds) { $0 }
+        } label: {
+            configuration.label.settingsControlContentPadding()
+        }
+    }
+}
+
+private extension View {
+    func settingsMenuTarget() -> some View {
+        labeledContentStyle(SettingsMenuContentStyle())
+            // Stacked accessibility layouts otherwise shrink to the wider of the two texts.
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .overlayPreferenceValue(MenuValueBounds.self) { anchor in
+                if let anchor {
+                    GeometryReader { geometry in
+                        SettingsMenuActivation(valueFrame: geometry[anchor])
+                            .accessibilityHidden(true)
+                    }
+                }
+            }
+            .transformPreference(MenuValueBounds.self) { $0 = nil }
+    }
+}
+
+public struct SettingsControlMenu<Content: View>: View {
+    private let title: LocalizedStringResource
+    private let value: Text
+    private let icon: String?
+    private let subtitle: LocalizedStringResource?
+    private let inset: Bool
+    private let titleIdentifier: String?
+    private let content: Content
+
+    public init(
+        _ title: LocalizedStringResource, value: Text, icon: String? = nil,
+        subtitle: LocalizedStringResource? = nil, inset: Bool = true, titleIdentifier: String? = nil,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.title = title
+        self.value = value
+        self.icon = icon
+        self.subtitle = subtitle
+        self.inset = inset
+        self.titleIdentifier = titleIdentifier
         self.content = content()
-        self.label = label()
     }
 
     public var body: some View {
-        Menu { content } label: {
-            label
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .settingsControlTarget()
+        let margin = inset ? MobileSettingsMetrics.rowInset : 0
+        SettingsDescribedControl {
+            LabeledContent {
+                Menu { content } label: {
+                    SettingsMenuValue(value)
+                        .padding(.trailing, margin)
+                        .settingsControlTarget()
+                        .accessibilityHidden(true)
+                }
+                .buttonStyle(.plain)
+            } label: {
+                Group {
+                    if let icon {
+                        Label { Text(title) } icon: { Image(systemName: icon) }
+                    } else if let titleIdentifier {
+                        Text(title).accessibilityIdentifier(titleIdentifier)
+                    } else {
+                        Text(title)
+                    }
+                }
+            }
+            .padding(.leading, margin)
+        } description: {
+            if let subtitle {
+                Text(subtitle)
+                    .padding(.horizontal, margin)
+            }
         }
-        .buttonStyle(.plain)
+        .padding(.vertical, inset ? MobileSettingsMetrics.controlVerticalInset : 0)
+        .settingsMenuTarget()
+        .containerValue(\.settingsContentOwnsInsets, inset)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(Text(title))
+        .accessibilityValue(value)
     }
 }
 #endif
+
+public extension View {
+    /// Use `inset: false` inside composite rows that already supply their own margins.
+    @ViewBuilder func settingsMenuPicker(inset: Bool = true) -> some View {
+        #if os(iOS)
+        pickerStyle(.menu)
+            .frame(minHeight: 44)
+            .padding(.horizontal, inset ? MobileSettingsMetrics.rowInset : 0)
+            .padding(.vertical, inset ? MobileSettingsMetrics.controlVerticalInset : 0)
+            .settingsMenuTarget()
+            .containerValue(\.settingsContentOwnsInsets, inset)
+        #else
+        pickerStyle(.menu)
+        #endif
+    }
+}
 
 public struct SettingsMenuValue: View {
     private let value: Text
@@ -349,7 +517,6 @@ public struct SettingsSectionGroup<Content: View, Footer: View>: View {
         #elseif os(iOS)
         let cornerRadius = MobileSettingsMetrics.groupCornerRadius
         let horizontalInset = MobileSettingsMetrics.rowInset
-        let verticalInset = MobileSettingsMetrics.controlVerticalInset
         let captionSpacing: CGFloat = 8
         #else
         let cornerRadius: CGFloat = 18
@@ -391,13 +558,17 @@ public struct SettingsSectionGroup<Content: View, Footer: View>: View {
                             bottomTrailing: last ? cardRadii.bottomTrailing : 0, topTrailing: first ? cardRadii.topTrailing : 0
                         )
                         #endif
-                        subview
+                        let ownsInsets = subview.containerValues.settingsContentOwnsInsets
+                        let row = subview
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, subview.containerValues.settingsContentOwnsInsets ? 0 : horizontalInset)
-                            .padding(.vertical, subview.containerValues.settingsContentOwnsInsets ? 0 : verticalInset)
-                            #if os(iOS)
-                            .frame(minHeight: MobileSettingsMetrics.rowMinHeight)
-                            #endif
+                            .padding(.horizontal, ownsInsets ? 0 : horizontalInset)
+                        #if os(iOS)
+                        let layout: MobileSettingsRowLayout = ownsInsets ? .customInsets : .group
+                        let paddedRow = layout { row }
+                        #else
+                        let paddedRow = row.padding(.vertical, ownsInsets ? 0 : verticalInset)
+                        #endif
+                        paddedRow
                             .contentShape(Rectangle())
                             #if os(iOS)
                             .modifier(SettingsSearchRowHighlight(cornerRadii: radii))

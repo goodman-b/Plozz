@@ -38,13 +38,23 @@ struct PlozziOSMyLibrariesSettingsView: View {
 
     var body: some View {
         if presentation == .settings {
-            ProfileSourcesView(scope: appModel.sourceSettingsScope(onAdd: onAddServer, onAddUser: onAddUser),
-                               canManage: { appModel.isActiveProfileAuthorized &&
-                                   (!appModel.managementRequiresParentalPIN || parentalAccess()) })
+            ProfileSourcesView(
+                scope: appModel.sourceSettingsScope(onAdd: onAddServer, onAddUser: onAddUser),
+                editLibrary: libraryEditor,
+                canManage: { appModel.isActiveProfileAuthorized &&
+                    (!appModel.managementRequiresParentalPIN || parentalAccess()) }
+            )
                 .environment(appModel.profiles)
         } else {
             setupContent
         }
+    }
+
+    private var libraryEditor: (@MainActor () -> AnyView)? {
+        guard !appModel.isOfflineMode, appModel.accountsProviders.resolvedActiveAccounts.contains(where: {
+            $0.provider.kind != .mediaShare && $0.provider.kind != .iptv
+        }) else { return nil }
+        return { AnyView(PlozziOSEditLibraryView(appModel: appModel, parentalAccess: parentalAccess)) }
     }
 
     private var setupContent: some View {
@@ -292,7 +302,19 @@ private struct PlozziOSMyLibrariesContent: View {
     private func libraryFailure(for group: ServerAccountGroup) -> some View {
         let account = activeAccount(in: group)
         let failure = account.flatMap { libraryFailures[$0.id] } ?? .serverUnreachable
-        return HStack {
+        return VStack(alignment: .leading) {
+            libraryFailureActions(account: account, failure: failure)
+            if let account {
+                PlozziOSPlexNetworkRecovery(server: account.server, failure: failure) {
+                    await loadLibraries()
+                }
+                .id(appModel.navigationLibrariesScopeKey)
+            }
+        }
+    }
+
+    private func libraryFailureActions(account: Account?, failure: AppError) -> some View {
+        HStack {
             Label {
                 if failure == .serverUnreachable {
                     Text("Can't reach this server — it may be offline.")
@@ -364,6 +386,7 @@ private struct PlozziOSMyLibrariesContent: View {
                         .tag(account.id)
                 }
             }
+            .settingsMenuPicker()
             .settingsSearchAnchor(
                 group.serverKey == searchGroup(for: "watcher-server-user")?.serverKey
                     ? "watcher-server-user" : "watcher-server-\(group.serverKey)"

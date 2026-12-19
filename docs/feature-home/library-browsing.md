@@ -7,6 +7,18 @@ across on typical phones (375–440 pt wide). A short row starts at the same
 leading edge without enlarging its posters. Accessibility text sizes keep a
 single column.
 
+## Browse by tag
+
+Select a tag on a title's details page to open the same sortable, filterable
+grid as **View All**. It shows other movies and series with that tag in the
+current profile's enabled libraries, combining matching copies across servers.
+Back returns to the title. Offline, tags remain visible as text.
+
+Matches use the whole tag name, ignoring case and surrounding whitespace.
+Jellyfin and Emby can filter on the server. Network shares use indexed NFO
+tags. Plex results depend on freeform tags supplied in library listings;
+genres and labels are not tags. Sparse catalogs may take longer to search.
+
 ## Open a title with a link
 
 Have your shortcut or automation open a `plozz://` URL on the iPhone, iPad,
@@ -113,6 +125,12 @@ are lowercase; an empty login becomes `guest`. Keep subfolder case and include
 access token. See the [reference encoder](../../Sources/CoreModels/MediaDeepLink.swift)
 and [share ID construction](../../Sources/AppRuntime/MediaShareAccountConfigurationService.swift).
 
+## Sort titles by name
+
+When Plozz derives a sort name, it ignores leading apostrophes: *The ’Burbs*
+sorts under **B** in either direction. Display titles and explicit sort names
+are unchanged. Server-paged libraries use the server’s own ordering.
+
 ## Sort TV shows by their newest episode addition
 
 In a TV library’s Browse grid, **Last Episode Date Added** puts a show first
@@ -192,6 +210,7 @@ top-level destinations. Mobile retains its existing Watchlist destination handof
 temporarily admitting a hidden navigation entry without changing the saved layout.
 Both reuse the full profile-scoped Watchlist and its saved sorting/filtering
 preferences instead of creating a separate row browser.
+
 On TV, browser entry keeps query controls and later cards out of focus until
 the first grid item actually receives native focus. This also covers delayed
 loads and nested Watchlist; empty and failed loads release the controls. Once
@@ -206,8 +225,11 @@ content header.
 On iPhone and iPad, the expanded row keeps Home's ambient background (or the
 theme's solid color when gradients are off). Opening a row shows its already-loaded
 titles and cached posters immediately. A paged shelf still fetches from its original
-cursor: the response replaces the preview rather than appending duplicate cards or
-skipping records filtered out of Home. A first page without a usable preview or a
+cursor, not the number of visible cards. Matching cards keep the Home row's order
+with fresh metadata; removed or ineligible cards are not copied from the preview.
+If another server becomes the primary copy of a merged title, its matching
+account and item references keep that title in its original Home position.
+Additional cards follow in source order. A first page without a usable preview or a
 replacement sort/filter shows grid placeholders; pagination keeps visible cards in place.
 Library Browse places Filter before Sort on both platforms, keeping Sort at the
 trailing end of the query controls.
@@ -217,7 +239,7 @@ inputs. Capturing the entire Home view causes a navigation update loop on iOS 18
 inside the production tab shell; standalone Home navigation does not reproduce
 it. Keep the shell-backed Films heading regression when changing this boundary.
 
-`HomeRowBrowseModel` preserves source order by default and loads additional
+`HomeRowBrowseModel` preserves the Home row's order by default and loads additional
 bounded pages as the grid advances. Library and collection rows use their existing
 container APIs. Provider Home feeds continue the exact feed: Plex uses its
 same-origin shelf key where available, while limit-only feeds extend their
@@ -238,7 +260,16 @@ Its hide-watched policy is reapplied after watch mutations for combined,
 per-library, and server rows; retained candidates can reappear when marked unwatched.
 
 Sorting and filtering first complete the shelf, then publish the whole-row
-result. Pending or failed queries never display a partially sorted page as a
+result. For a Jellyfin grouped movie/TV Recently Added library shelf (including
+the corresponding web Home section), the first explicit query uses a count and
+a complete native Latest response instead of downloading growing page prefixes.
+Later sorts and filters reuse those cards until the browser closes. This also
+applies to Emby library and legacy web shelves, not its native Home sections.
+Combined Recently Added completes each account independently: grouped feeds use
+their native snapshots, while offset-based feeds continue from their existing
+cursor. A custom row that includes a scoped web Recent feed uses the same native
+inventory for a saved or explicitly selected sort/filter.
+Pending or failed queries never display a partially sorted page as a
 complete answer. This can require more requests and memory than opening the
 default-order grid, especially for large collections. Custom rows retain their
 previous projection when any source fails a complete query; Retry resumes the
@@ -248,6 +279,35 @@ navigation/supersession, and profile/source visibility is checked again after
 asynchronous work. Watchlist reuses Home's full retained data in its existing tab;
 the preview does not reinterpret its account-wide membership. Browse controls
 are destination-local and do not change the Home row's settings or order.
+
+### MDBList rows
+
+Pinned lists store the numeric list ID, display name and per-row availability
+choice in the profile's Home settings, not a pasted URL or credential. The
+editor, Home and See all share the same 20-entry cursor pages. Paging advances
+by raw list position, not by the number of visible cards. The first occurrence
+of a movie or show wins across duplicate IDs; a movie and a show can share a
+TMDb number. The ordinary Home preview bounds the number of entries inspected.
+
+**All titles** is the default for viewers allowed to discover titles. Unowned
+titles use Search's request mark when Seerr is connected and the not-in-library
+mark otherwise. Selecting a card opens details; it never submits a request.
+**In my libraries** remains available and an explicit selection is preserved.
+Restricted viewers only see verified library matches.
+
+The active viewer's identity index supplies
+candidate copies; Jellyfin, Emby and Plex can also suggest candidates on a cold
+index. Silo and indexed share titles depend on index coverage. Only a live
+library record of the right kind with a matching external ID and no conflicting
+IDs earns playback. Music-only libraries and live channels are not movie/show
+matches. An index hint alone cannot turn a discovery card into a playable item.
+
+The connected client caches catalog pages in memory for up to 24 hours, not
+playback rights. Refresh happens on use, not on a guaranteed background schedule.
+Edit lists on mdblist.com. **Trackers → MDBList → Refresh lists** expires the
+cached pages and requests a Home reload. Editing or removing a Home row never
+changes the list on MDBList.
+Playback and watch state always come from the viewer's authorized sources.
 
 ## Browse failures
 
@@ -340,8 +400,12 @@ library names or identifiers.
   library-scoped Continue Watching and Recently Added plus native Plex hubs
   or Jellyfin/Emby movie recommendation categories. TV uses Showcase, showing
   its mode tabs only while the first row is active; mobile uses touch-sized rows.
-  iPhone and iPad keep Recommended, Browse, Collections, and Playlists in a
+  iPhone and iPad keep Recommended, Browse, Collections, Playlists and Folders in a
   horizontally scrolling tab strip, limited to the provider's capabilities.
+  Settings → App navigation previews and edits that shared order. Open
+  **Edit library** from the library toolbar, its tab name in App navigation
+  or Settings → Sources, even if the library has no tab. Auto, Posters and
+  Landscape affect collection covers, not the titles inside a collection.
   `LibraryPresentationSettings` shares tab order/visibility and TV logo size
   across libraries, independently of Home and detail pages. Recommended row
   order/visibility is account-and-library-qualified within that profile.
@@ -473,6 +537,9 @@ library names or identifiers.
   watch state reuses file facts for up to two minutes without retaining stale
   history or repeating version hydration; catalog changes discard those facts.
   Watch/catalog changes invalidate query membership/history without scanning covered library views.
+  Marking a movie watched in **Unwatched** removes it without changing filters or reopening
+  the library. Badge updates are optimistic; after the write succeeds, the active
+  watch-dependent filter or sort rereads membership from the provider.
   A failed background refresh retains the grid and retries the refresh itself
   through Try Again, rather than only retrying failed paging requests.
   Series format/history queries roll up logical episodes, not alternate files.

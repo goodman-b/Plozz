@@ -41,6 +41,50 @@ enum HomeTabRoot {
     case allLibraries([AggregatedLibrary])
 }
 
+struct TVRowBrowser: View {
+    @Environment(\.plozzMetrics) private var metrics
+    let browser: HomeRowBrowseModel
+    let spoilerSettings: SpoilerSettings
+    let depth: DetailStackDepth
+    let onSelect: (MediaItem) -> Void
+
+    static func tagResults(
+        _ tag: String, excluding subject: MediaItem,
+        accounts: @escaping @MainActor () -> [ResolvedAccount], visibility: HomeLibraryVisibilityModel,
+        identitySources: @escaping @Sendable (MediaItem) -> [MediaSourceRef],
+        authorized: @escaping @MainActor () -> Bool
+    ) -> HomeRowBrowseModel? {
+        guard authorized() else { return nil }
+        let owners = accounts()
+        let disabled = visibility.visibility.disabledKeys
+        return .tagged(tag, excluding: subject, accounts: owners, disabledKeys: disabled, identitySources: identitySources) {
+            authorized() && visibility.visibility.disabledKeys == disabled && accounts().elementsEqual(owners) {
+                $0.account.id == $1.account.id && $0.credentialRevision == $1.credentialRevision
+                    && $0.plexHomeUserID == $1.plexHomeUserID && $0.provider.session.userID == $1.provider.session.userID
+            }
+        }
+    }
+
+    var body: some View {
+        HomeRowBrowseView(
+            model: browser,
+            columns: browser.style == .landscape
+                ? Array(metrics.posterColumns.prefix(max(1, metrics.posterColumns.count / 2)))
+                : metrics.posterColumns
+        ) { item in
+            PosterCardView(
+                item: item, style: browser.style == .landscape ? .landscape : .poster,
+                spoilerSettings: spoilerSettings
+            ) {
+                onSelect(item)
+            }
+            .navigationEntryFocus(.content)
+        }
+        .onAppear { depth.pageAppeared(browser.id) }
+        .onDisappear { depth.pageDismissed(browser.id) }
+    }
+}
+
 private struct PlaylistDetailRoute: Hashable {
     let origin: VideoPlaylistPlaybackOrigin
 }
@@ -58,7 +102,6 @@ struct HomeTab: View {
     /// another process, so its titles have to be resolved on this side.
     @Environment(\.locale) private var locale
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.plozzMetrics) private var metrics
     @Environment(\.detailPlaybackPreparationAllowed) private var playbackPreparationAllowed
     @Environment(LibraryPresentationSettingsModel.self) private var libraryPresentation
     @Environment(\.plozzArtworkPolicy) private var artworkPolicy
@@ -72,6 +115,7 @@ struct HomeTab: View {
     let accounts: [ResolvedAccount]
     var upcomingAccounts: @MainActor () -> [ResolvedAccount] = { [] }
     var upcomingWatchlist: @MainActor () -> [MediaItem] = { [] }
+    var refreshWatchlist: @MainActor () async -> Void = {}
     var isProfileAuthorized: @MainActor () -> Bool = { false }
     /// Every server added to the device, regardless of what this profile has
     /// switched on. Home needs it to tell "no servers yet" from "all off".
@@ -286,61 +330,26 @@ struct HomeTab: View {
     }
 
     private var sharedHomeViewModel: HomeViewModel {
-        runtime.homeViewModel.value(forKey: runtime.scopeKey, onDiscard: { $0.invalidate() }) {
-            HomeViewModel(
-                accounts: accounts,
-                profileNamespace: libraryPreferencesNamespace,
-                layoutStore: homeLayoutStore,
-                contentStore: homeContentStore,
-                identitySources: identitySources,
-                currentVisibility: { homeVisibility.visibility },
-                prepareHomeVisibility: { await homeVisibility.prepareServerDefaults(accounts: accounts, homeLoad: $0) },
-                isSnapshotAccessAllowed: { [allows = runtime.allowsSnapshot, scope = runtime.scopeKey] in allows(scope) },
-                sectionDiagnostics: homeVisibility.sectionDiagnostics,
-                pendingWatchMutations: pendingWatchMutations,
-                recentlyAppliedRecency: appliedWatchRecency,
-                mediaItemActionHandler: mediaItemActionHandler,
-                contentPublisher: { continueWatching, latest in
-                    let policy = ArtworkPresentationPolicy(
-                        area: .topShelf,
-                        settings: ArtworkSettingsStore(namespace: libraryPreferencesNamespace).load(),
-                        providers: MetadataProviderSettingsStore().load(),
-                        logoLanguage: locale.identifier
-                    )
-                    await TopShelfPublisher.publish(
-                        for: runtime.scopeKey, publication: runtime.topShelf,
-                        continueWatching: continueWatching,
-                        latest: latest,
-                        locale: locale,
-                        spoilerSettings: SpoilerSettingsStore(namespace: libraryPreferencesNamespace).load(),
-                        showsContentRatings: ContentRatingSettingsStore(namespace: libraryPreferencesNamespace).load(),
-                        resolveMetadata: { item in
-                            guard let accountID = item.sourceAccountID else { return item }
-                            return try await TopShelfItemResolver.resolve(
-                                .init(id: item.id, accountID: accountID), accounts: accounts
-                            )
-                        },
-                        resolveArtwork: { item in
-                            let source = MediaArtworkSource(
-                                item: item, placement: item.kind == .episode ? .seriesPoster : .poster,
-                                policy: policy
-                            )
-                            guard let artwork = await source.resolve(variant: .posterCard, maxAspectRatio: 1)
-                            else { return nil }
-                            return await TopShelfArtworkEncoder.shared.data(for: artwork.image, format: .png)
-                        },
-                        resolveBackdrop: { item in
-                            let subject = item.kind == .episode ? ArtworkRouter.seriesArtworkItem(for: item) : item
-                            let source = MediaArtworkSource(
-                                item: subject, placements: [.detailBackdrop, .poster], policy: policy
-                            )
-                            guard let artwork = await source.resolve(variant: .heroBackdrop) else { return nil }
-                            return await TopShelfArtworkEncoder.shared.data(for: artwork.image, format: .jpeg)
-                        }
-                    )
-                }
-            )
-        }
+        HomeTabRuntime.resolveHomeViewModel(
+            box: runtime.homeViewModel,
+            scopeKey: runtime.scopeKey,
+            modelKey: runtime.modelKey,
+            makeMDBListHome: runtime.makeMDBListHome,
+            accounts: accounts,
+            profileNamespace: libraryPreferencesNamespace,
+            trackerWatchHistory: runtime.trackerWatchHistory,
+            homeVisibility: homeVisibility,
+            homeLayoutStore: homeLayoutStore,
+            homeContentStore: homeContentStore,
+            identitySources: identitySources,
+            pendingWatchMutations: pendingWatchMutations,
+            appliedWatchRecency: appliedWatchRecency,
+            mediaItemActionHandler: mediaItemActionHandler,
+            allowsHomeAccess: runtime.allowsHomeAccess,
+            topShelf: runtime.topShelf,
+            startupWorkGate: runtime.startupWorkGate,
+            locale: locale
+        )
     }
 
     private var homeRoot: some View {
@@ -447,6 +456,7 @@ struct HomeTab: View {
                 configuredServerCount: configuredServerCount,
                 enabledServerCount: accounts.count
             )
+            .id(runtime.modelKey)
             .externalMediaOpeningFailures(externalOpening)
             .alert(
                 heroRequestConfirmation == nil ? Text("Request Failed") : Text(verbatim: "Seerr"),
@@ -488,6 +498,7 @@ struct HomeTab: View {
             spoilerSettings: spoilerSettings,
             onSelect: { navigate($0) }
         )
+        .task { await refreshWatchlist() }
     }
 
     /// One library's paged grid. Shared by the pushed `MediaLibrary` destination
@@ -508,7 +519,8 @@ struct HomeTab: View {
                     containerKind: library.kind,
                     sourceAccountID: browse.sourceAccountID,
                     settingsNamespace: libraryPreferencesNamespace,
-                    presentation: libraryPresentation
+                    presentation: libraryPresentation,
+                    pendingWatchMutations: pendingWatchMutations
                 ),
                 title: navigationTitles(
                     "\(browse.sourceAccountID ?? library.sourceAccountID ?? ""):\(library.id)",
@@ -552,7 +564,8 @@ struct HomeTab: View {
                     sortKeySuffix: AllLibrariesBrowse.sortKeySuffix,
                     sourceAccountID: nil,
                     settingsNamespace: libraryPreferencesNamespace,
-                    presentation: libraryPresentation
+                    presentation: libraryPresentation,
+                    pendingWatchMutations: pendingWatchMutations
                 ),
                 title: navigationTitles(NavigationLibraryLayout.allLibrariesKey, default: Text(AllLibrariesBrowse.title)),
                 isNavigationRoot: true,
@@ -582,19 +595,8 @@ struct HomeTab: View {
                 Group {
                     switch destination {
                     case let .row(browser):
-                        HomeRowBrowseView(
-                            model: browser,
-                            columns: browser.style == .landscape
-                                ? Array(metrics.posterColumns.prefix(max(1, metrics.posterColumns.count / 2)))
-                                : metrics.posterColumns
-                        ) { item in
-                            PosterCardView(
-                                item: item, style: browser.style == .landscape ? .landscape : .poster,
-                                spoilerSettings: spoilerSettings
-                            ) {
-                                navigate(item)
-                            }
-                            .navigationEntryFocus(.content)
+                        TVRowBrowser(browser: browser, spoilerSettings: spoilerSettings, depth: detailStackDepth) {
+                            navigate($0)
                         }
                     case .watchlist:
                         watchlistRoot
@@ -735,6 +737,7 @@ struct HomeTab: View {
                         onSelectPerson: { person, accountID in
                             path.append(PersonRoute(person: person, sourceAccountID: accountID))
                         },
+                        onSelectTag: openTag,
                         stackDepth: detailStackDepth,
                         heroTrailerResolver: makeHeroTrailerResolver(),
                         preservesHeroTrailerOnDisappear: preservesHeroTrailerOnReturn,
@@ -780,6 +783,7 @@ struct HomeTab: View {
                         onSelectPerson: { person, accountID in
                             path.append(PersonRoute(person: person, sourceAccountID: accountID))
                         },
+                        onSelectTag: openTag,
                         stackDepth: detailStackDepth,
                         heroTrailerResolver: makeHeroTrailerResolver(),
                         preservesHeroTrailerOnDisappear: preservesHeroTrailerOnReturn,
@@ -1326,6 +1330,17 @@ struct HomeTab: View {
         }
     }
 
+    private func openTag(_ tag: String, subject: MediaItem) {
+        let profile = profilesModel?.activeProfileID
+        guard let browser = TVRowBrowser.tagResults(
+            tag, excluding: subject, accounts: upcomingAccounts, visibility: homeVisibility,
+            identitySources: identitySources, authorized: { [profilesModel, isProfileAuthorized] in
+                isProfileAuthorized() && profilesModel?.activeProfileID == profile
+            }
+        ) else { return }
+        HomeBrowseDestination.row(browser).push(onto: $path, chrome: navigationChrome)
+    }
+
     /// Pushes a detail page for any item — movies get a Movie Details page (with a
     /// Play button); series/seasons get their children list. A tapped episode is
     /// redirected to its *series* page so the user never
@@ -1408,6 +1423,9 @@ struct HomeTab: View {
             metadataLanguage: metadataLanguage,
             localizedDetailMetadataResolver: {
                 await DetailMetadataResolver.household.resolve($0, language: $1)
+            },
+            seasonOverviewLoader: {
+                await DetailMetadataResolver.household.seasonOverviews(for: $0, season: $1, missing: $2, language: $3)
             },
             onlineTrailerResolver: { await DetailMetadataResolver.household.trailers(for: $0) },
             trailerSettings: heroBackground,
@@ -1507,6 +1525,7 @@ struct HomeTab: View {
                 onSelectPerson: { person, accountID in
                     path.append(PersonRoute(person: person, sourceAccountID: accountID))
                 },
+                onSelectTag: openTag,
                 stackDepth: detailStackDepth,
                 heroTrailerResolver: makeHeroTrailerResolver(),
                 preservesHeroTrailerOnDisappear: preservesHeroTrailerOnReturn,

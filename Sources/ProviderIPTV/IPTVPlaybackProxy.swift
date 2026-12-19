@@ -14,6 +14,7 @@ actor IPTVPlaybackProxy {
     /// on the first loopback chunk instead of falling back to `av_probe_input_buffer2`.
     private static let minimumTransportPrefixBytes = 389
     private static let handoffTTLSeconds: TimeInterval = 5
+    private static let renditionHandoffTTLSeconds: TimeInterval = 1
     private static let uriAttributeRegex = try! NSRegularExpression(pattern: #"\bURI="([^"]+)""#)
     private struct HeldStreamHandoff {
         let token: UUID
@@ -56,6 +57,7 @@ actor IPTVPlaybackProxy {
     private var deliveryFailure: PlaybackDeliveryFailure?
     private var livePlaylistURL: URL?
     private var cachedManifestHandoff: (data: Data, expiresAt: TimeInterval)?
+    private var probedRendition: (url: URL, data: Data, expiresAt: TimeInterval)?
     private var cachedFailureHandoff: (status: Int, expiresAt: TimeInterval)?
     private var heldStreamHandoff: HeldStreamHandoff?
     private var preconnectTask: Task<Void, Never>?
@@ -246,7 +248,8 @@ actor IPTVPlaybackProxy {
                 try Task.checkCancellation()
                 guard !stopped else { throw CancellationError() }
                 guard let text = String(data: body, encoding: .utf8) else { throw IPTVError.malformed }
-                evidence.playlist(Self.playlistEvidence(text))
+                let facts = Self.playlistEvidence(text)
+                evidence.playlist(facts)
                 diagnosticStage = .manifest
                 let rewritten = try rewrite(text, baseURL: response.url ?? activeOrigin)
                 try Task.checkCancellation()
@@ -255,6 +258,7 @@ actor IPTVPlaybackProxy {
                 evidence.finish(outcome: .complete, receivedBytes: receivedBytes)
                 diagnosticStage = nil
                 guard !stopped else { return }
+                deliveryFailure?.rememberLivePlaylist(data, facts: facts, for: .seconds(Self.handoffTTLSeconds))
                 cachedManifestHandoff = (data, uptime() + Self.handoffTTLSeconds)
                 return
             }
@@ -290,6 +294,7 @@ actor IPTVPlaybackProxy {
 
     private func discardHandoffs() {
         cachedManifestHandoff = nil
+        probedRendition = nil
         cachedFailureHandoff = nil
         if let held = heldStreamHandoff {
             heldStreamHandoff = nil
@@ -522,18 +527,30 @@ actor IPTVPlaybackProxy {
             }
             // Fast path 1: serve a preconnected/probed rewritten manifest. A format probe leaves
             // the cache intact for the immediately following player open; the player consumes it.
+            var manifestHandoff: Data?
             if canSharePreconnect, let cached = cachedManifestHandoff {
                 if uptime() < cached.expiresAt {
                     if !isFormatProbe { cachedManifestHandoff = nil }
-                    try await Self.send(connection, data: Data(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: \(cached.data.count)\r\nConnection: close\r\n\r\n".utf8
-                    ))
-                    sentResponse = true
-                    try await Self.send(connection, data: cached.data)
-                    return
+                    manifestHandoff = cached.data
                 } else {
                     cachedManifestHandoff = nil
                 }
+            }
+            if let cached = probedRendition {
+                if uptime() >= cached.expiresAt {
+                    probedRendition = nil
+                } else if cached.url == url, request[0] == "GET", outgoing.isEmpty, !isFormatProbe {
+                    manifestHandoff = cached.data
+                    probedRendition = nil
+                }
+            }
+            if let data = manifestHandoff {
+                try await Self.send(connection, data: Data(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: \(data.count)\r\nConnection: close\r\n\r\n".utf8
+                ))
+                sentResponse = true
+                try await Self.send(connection, data: data)
+                return
             }
             // Fast path 2: a format probe on an already-preconnected binary stream answers from
             // the buffered prefix while keeping the held stream open for the player load.
@@ -625,7 +642,8 @@ actor IPTVPlaybackProxy {
                         try Task.checkCancellation()
                     }
                     guard let text = String(data: body, encoding: .utf8) else { throw IPTVError.malformed }
-                    activeEvidence.playlist(Self.playlistEvidence(text))
+                    let facts = Self.playlistEvidence(text)
+                    activeEvidence.playlist(facts)
                     diagnosticStage = .manifest
                     let rewritten = try rewrite(text, baseURL: response.url ?? url)
                     try Task.checkCancellation()
@@ -635,10 +653,20 @@ actor IPTVPlaybackProxy {
                         livePlaylistURL = response.url
                     }
                     let data = Data(rewritten.utf8)
+                    if isLiveRootGet, startsAtByteZero, response.statusCode == 200, !stopped {
+                        deliveryFailure?.rememberLivePlaylist(data, facts: facts, for: .seconds(Self.handoffTTLSeconds))
+                    }
                     activeEvidence.finish(outcome: .complete, receivedBytes: receivedBytes)
                     diagnosticStage = nil
                     if isLiveRootGet, isFormatProbe, startsAtByteZero, !stopped {
                         cachedManifestHandoff = (data, uptime() + Self.handoffTTLSeconds)
+                    } else if isLive, !isLiveRoot, isFormatProbe, outgoing.isEmpty, !stopped,
+                              response.statusCode == 200, response.value(forHTTPHeaderField: "Content-Range") == nil,
+                              facts.hasHeader, !facts.isMaster, facts.segments > 0,
+                              !facts.hasMap, !facts.hasEncryption, !facts.hasEndList,
+                              data.count <= PlaybackDeliveryFailure.maximumLivePlaylistProbeBytes {
+                        // Only the immediate decoder GET of this exact rendition may consume the probe.
+                        probedRendition = (url, data, uptime() + Self.renditionHandoffTTLSeconds)
                     }
                     try await Self.send(connection, data: Data(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: \(data.count)\r\nConnection: close\r\n\r\n".utf8
@@ -684,28 +712,38 @@ actor IPTVPlaybackProxy {
                             receivedBytes += chunk.count
                         }
                     }
+                    // URLSession can expand an encoded response. Only relay the upstream length
+                    // for identity-encoded, finite children; live roots still stream to EOF.
+                    let encoding = response.value(forHTTPHeaderField: "Content-Encoding")?.lowercased()
+                    let length = response.expectedContentLength
+                    let fixedLength = isLive && !isLiveRoot && (encoding == nil || encoding == "identity")
+                        && response.value(forHTTPHeaderField: "Transfer-Encoding") == nil
+                        && length > 0 && length >= prefix.count
+                        && response.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init) == length
                     diagnosticStage = nil
-                    try await Self.send(connection, data: responseHead(response, chunked: true))
+                    try await Self.send(connection, data: responseHead(response, chunked: !fixedLength))
                     sentResponse = true
                     diagnosticStage = .body
                     if !prefix.isEmpty {
                         activeEvidence.received(receivedBytes)
                         try Task.checkCancellation()
                         diagnosticStage = nil
-                        try await Self.sendChunk(connection, data: prefix)
+                        try await Self.sendBody(connection, data: prefix, chunked: !fixedLength)
                         diagnosticStage = .body
                     }
                     while let chunk = try await stream.nextChunk() {
                         receivedBytes += chunk.count
+                        guard !fixedLength || receivedBytes <= length else { throw AppError.invalidResponse }
                         activeEvidence.received(receivedBytes)
                         try Task.checkCancellation()
                         diagnosticStage = nil
-                        try await Self.sendChunk(connection, data: chunk)
+                        try await Self.sendBody(connection, data: chunk, chunked: !fixedLength)
                         diagnosticStage = .body
                     }
+                    guard !fixedLength || receivedBytes == length else { throw AppError.invalidResponse }
                     activeEvidence.finish(outcome: .complete, receivedBytes: receivedBytes)
                     diagnosticStage = nil
-                    try await Self.send(connection, data: Data("0\r\n\r\n".utf8))
+                    if !fixedLength { try await Self.send(connection, data: Data("0\r\n\r\n".utf8)) }
                 }
             } onCancel: { if !handedOff { stream.cancel() } }
         } catch {
@@ -815,6 +853,7 @@ actor IPTVPlaybackProxy {
             return [:]
         }
         func fetch(_ target: URL, timeout: TimeInterval? = nil) async throws -> (IPTVHTTPChunkStream, HTTPURLResponse) {
+            if isLive, url == origin, method == "GET" { deliveryFailure?.discardLivePlaylist() }
             let scoped = scopedHeaders(for: target)
             diagnosticSequence = min(1_000_000, diagnosticSequence + 1)
             var request = PlaybackDeliveryEvidence.Request(
@@ -1152,7 +1191,8 @@ actor IPTVPlaybackProxy {
         }
     }
 
-    private nonisolated static func sendChunk(_ connection: NWConnection, data: Data) async throws {
+    private nonisolated static func sendBody(_ connection: NWConnection, data: Data, chunked: Bool) async throws {
+        guard chunked else { return try await send(connection, data: data) }
         var output = Data((String(data.count, radix: 16) + "\r\n").utf8)
         output.append(data)
         output.append(Data("\r\n".utf8))

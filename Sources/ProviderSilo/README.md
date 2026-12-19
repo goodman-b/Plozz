@@ -1,5 +1,10 @@
 # Native Silo provider
 
+Movie studio search uses the profile's [scoped studio facet and rule query](https://github.com/Silo-Server/silo-server/blob/82d2a3b4265292df4242058ffd04a97eb7f43ed6/internal/apiv2/catalog_items.go),
+not title search. The selected facet value is an exact `studio is` rule in the same
+movie library. Pages use `seek` and exact totals; a server without the facet offers
+no studio suggestions.
+
 Per-library Recently Added reads the scoped library section, not the series
 catalog sorted by `added_at`. Episode and series cards keep their server order
 and identity, including when a series has a separate playable episode ID.
@@ -124,7 +129,9 @@ documented in the [upstream Home handlers](https://github.com/Silo-Server/silo-s
 Only video cards are displayed. Disabled Plozz libraries require exact membership
 in an enabled library; title matches alone never establish membership. Continue
 Watching and Next Up resolve the server-selected playable episode and retain
-resume state and verified parent artwork. Shared Home composition still owns
+resume state and verified parent artwork, including short offsets. A `/progress`
+entry alone does not establish Home membership: it can outlive dismissal.
+Shared Home composition still owns
 multi-server merging and explicit Plozz profile customizations.
 
 Within one batch refresh, enabled-library discovery, exact membership results

@@ -92,6 +92,30 @@ final class PlozzigenLiveOutputTests: XCTestCase {
         XCTAssertEqual(detected.liveJoinProfile, .standard)
     }
 
+    func testSystemDisplayIngestsOwnedIPTVRelayButPreservesDirectHLSForPhoneAndReachableOrigins() throws {
+        let relay = try XCTUnwrap(URL(string: "http://127.0.0.1:12345/\(UUID())/channel"))
+        _ = PlaybackDeliveryFailure.register(loopbackURL: relay)
+        defer { PlaybackDeliveryFailure.unregister(loopbackURL: relay) }
+        let origin = try XCTUnwrap(URL(string: "https://example.invalid/live.m3u8"))
+        let external = PlozzigenVideoEngine.liveLoadOptions(
+            httpHeaders: [:], url: relay, sourceFormat: .hls, usesSystemLiveVideoPresentation: true)
+        XCTAssertFalse(external.nativeRemoteHLS)
+        XCTAssertNil(external.dvrWindowSeconds)
+        XCTAssertEqual(external.liveJoinProfile, .fastZap)
+        XCTAssertTrue(external.liveFastJoin)
+        XCTAssertFalse(external.upscalesLowResolutionVideo)
+        let buffered = PlozzigenVideoEngine.liveLoadOptions(
+            httpHeaders: [:], url: relay, sourceFormat: .hls, usesSystemLiveVideoPresentation: true,
+            buffer: .tenSeconds, videoUpscaling: .standard)
+        XCTAssertEqual(buffered.liveEdgeCushionSeconds, 10)
+        XCTAssertEqual(buffered.liveJoinProfile, .standard)
+        XCTAssertFalse(buffered.liveFastJoin)
+        XCTAssertFalse(buffered.upscalesFullHDVideo)
+        XCTAssertTrue(PlozzigenVideoEngine.liveLoadOptions(httpHeaders: [:], url: relay, sourceFormat: .hls).nativeRemoteHLS)
+        XCTAssertTrue(PlozzigenVideoEngine.liveLoadOptions(
+            httpHeaders: [:], url: origin, usesSystemLiveVideoPresentation: true).nativeRemoteHLS)
+    }
+
     func testOnlyOwnedLocalRewindRequestsRetentionAndShortHLSIngest() {
         for format in [PlozzigenLiveSourceProbe.Format.transportStream, .hls] {
             for local in [false, true] {
@@ -158,7 +182,7 @@ final class PlozzigenLiveOutputTests: XCTestCase {
         XCTAssertFalse(options.suppressDisplayCriteria)
     }
 
-    func testSingleChannelLiveTransportStreamRoutesToSoftwareHostAndMultiviewStaysAutomatic() throws {
+    func testSingleChannelFastJoinDoesNotForceTheDecoderAndMultiviewStaysAutomatic() throws {
         let tsURL = try XCTUnwrap(URL(string: "http://127.0.0.1/live/channel.ts"))
         let hlsURL = try XCTUnwrap(URL(string: "http://127.0.0.1/live/channel.m3u8"))
         let singleChannelPolicy = LiveChannelOutputPolicy(
@@ -172,13 +196,19 @@ final class PlozzigenLiveOutputTests: XCTestCase {
             httpHeaders: [:], url: tsURL, outputPolicy: singleChannelPolicy
         )
         XCTAssertTrue(singleTS.liveFastJoin)
-        XCTAssertEqual(singleTS.preferredDecodePath, .software)
+        XCTAssertEqual(singleTS.preferredDecodePath, .automatic)
+        #if os(tvOS)
+        XCTAssertTrue(singleTS.prefersDirectLiveH264)
+        #else
+        XCTAssertFalse(singleTS.prefersDirectLiveH264)
+        #endif
         XCTAssertNil(singleTS.liveStartupSingleSegmentMinimumSeconds)
 
         let multiviewTS = PlozzigenVideoEngine.liveLoadOptions(
             httpHeaders: [:], url: tsURL, outputPolicy: multiviewPolicy
         )
         XCTAssertFalse(multiviewTS.liveFastJoin)
+        XCTAssertFalse(multiviewTS.prefersDirectLiveH264)
         XCTAssertEqual(multiviewTS.preferredDecodePath, .automatic)
 
         let singleHLS = PlozzigenVideoEngine.liveLoadOptions(
@@ -186,15 +216,17 @@ final class PlozzigenLiveOutputTests: XCTestCase {
         )
         XCTAssertTrue(singleHLS.liveFastJoin)
         XCTAssertTrue(singleHLS.nativeRemoteHLS)
+        XCTAssertFalse(singleHLS.prefersDirectLiveH264)
         XCTAssertEqual(singleHLS.preferredDecodePath, .automatic)
         let detectedTS = PlozzigenVideoEngine.liveLoadOptions(
             httpHeaders: [:], url: hlsURL, sourceFormat: .transportStream, outputPolicy: singleChannelPolicy
         )
-        XCTAssertEqual(detectedTS.preferredDecodePath, .software)
+        XCTAssertEqual(detectedTS.prefersDirectLiveH264, singleTS.prefersDirectLiveH264)
+        XCTAssertEqual(detectedTS.preferredDecodePath, .automatic)
     }
 
     @MainActor
-    func testLocalRewindAndManualCushionTakePrecedenceOverFastJoin() throws {
+    func testAutomaticJoinRetainsLocalHistoryAndManualCushionStillTakesPrecedence() throws {
         let tsURL = try XCTUnwrap(URL(string: "http://127.0.0.1/live/channel.ts"))
         let singleChannelPolicy = LiveChannelOutputPolicy(
             isAudible: true, sharesAudioSession: false, suppressesDisplayMatching: false, allowsFastJoin: true
@@ -207,7 +239,7 @@ final class PlozzigenLiveOutputTests: XCTestCase {
         )
         XCTAssertNil(defaultTSOptions.dvrWindowSeconds)
         XCTAssertTrue(defaultTSOptions.liveFastJoin)
-        XCTAssertEqual(defaultTSOptions.preferredDecodePath, .software)
+        XCTAssertEqual(defaultTSOptions.preferredDecodePath, .automatic)
 
         var buffer = LivePlaybackBuffer.automatic
         let engine = try PlozzigenVideoEngine(
@@ -218,8 +250,9 @@ final class PlozzigenLiveOutputTests: XCTestCase {
             httpHeaders: [:], url: tsURL, localRewind: true, outputPolicy: singleChannelPolicy
         )
         XCTAssertEqual(dvrOptions.dvrWindowSeconds, LiveChannelRewindPolicy.maximumLocalSeconds)
-        XCTAssertFalse(dvrOptions.liveFastJoin)
+        XCTAssertTrue(dvrOptions.liveFastJoin)
         XCTAssertEqual(dvrOptions.preferredDecodePath, .automatic)
+        XCTAssertEqual(dvrOptions.prefersDirectLiveH264, defaultTSOptions.prefersDirectLiveH264)
 
         buffer = .tenSeconds
         let manualBufferOptions = engine.liveLoadOptions(httpHeaders: [:], url: tsURL, outputPolicy: singleChannelPolicy)

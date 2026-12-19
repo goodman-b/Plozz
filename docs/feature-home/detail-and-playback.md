@@ -12,6 +12,11 @@
 | Provider-native playback identity and resume | `MediaItem.retargetedForPlayback` owns account/item/file routing and cross-source resume reconciliation. Picker IDs are not provider media IDs. |
 | Live account/locality routing | `AppRuntime.PlaybackSourceSelection` remains outside feature core. A detail resolution neither authorizes playback nor replaces the normal inventory/admission gates. |
 
+If an automatically selected movie ID returns Not Found, detail can retry the
+tapped, validated movie on the same account once. The missing ID stays out of
+that page's source picker and playback choices. Explicit editions, unverified
+discovery IDs, and authorization failures never trigger this fallback.
+
 `Resolution` is a synchronous value, not retained observable state. Recompute it
 from current inputs at activation. Its `playItem` is computed only when needed;
 rendering picker options does not construct a playback item or reconcile resume.
@@ -19,6 +24,12 @@ Source/version overrides remain visit-local view state. Selecting another source
 still clears the version override, invalidates preparation, and invokes the
 model's existing fenced source switch. Preference persistence stays in the
 profile-scoped version store.
+
+Version lists on iPhone, iPad and Apple TV keep the provider's file order,
+including after a fresh inventory loads. Same-account editions keep their files
+together, with the opened item's list first. File size and automatic or remembered
+selections do not move a row. Locally grouped share files and synthesized
+single-file editions have no server version list and retain their stable fallback order.
 
 Platform inputs deliberately differ: TV item detail uses the model's picker
 sources; mobile uses `playbackSources` and enriches episode metadata on the same
@@ -50,6 +61,9 @@ it opens the series with the advertised episode selected for Play.
 Runtime detail preselection preserves an episode or season together with its
 provider-local parent IDs; only the resolved parent enters ordinary series
 source ranking. Direct playback still selects the best playable child copy.
+Switching sources resolves the season's parent on the newly selected server,
+even when both servers use the same numeric season ID. On Apple TV the episode
+browser can take focus as soon as it starts revealing, never while still masked.
 Opening hydration preserves populated source versions ahead of membership-only
 index refs and applies fresh native stream facts without inventing playable
 versions for series containers. Cold discovery-to-library recovery uses the same
@@ -195,6 +209,10 @@ for timing scope and scrolling limitations.
 
 ## Pending primary action
 
+On Apple TV, the Play menu builds disc and external-player actions in a separate
+view. Keep the selected item out of the inline menu's stored layout: duplicating
+it through the nested hero can exhaust the main stack before the page appears.
+
 During an iPhone swipe back, detail follows the finger while the Home hero and
 rows slide back into place together. With horizontal navigation bars, the system
 Back button fades in place; Home’s profile and audio controls still scroll away
@@ -209,6 +227,21 @@ the artwork; they must not be squeezed into its fixed height. Series seasons
 remain directly below the complete header. Cast & Crew precedes Related. Related
 renders only real results, including short rows, without a speculative skeleton.
 Its request still starts during page entry, not when the row scrolls into view.
+
+Compact series pages reserve the facts, synopsis and badge rows when opened
+from a sparse episode card. The trailer slot participates in action fitting
+before lookup completes. On a portrait-to-landscape player presentation, the
+last portrait frame covers the page's layout change until presentation ends.
+Playback prepares during rotation. Reveal the player only once the scene and
+window agree on its orientation and geometry. The player owns a single Close
+button through loading and transport startup; the transport reserves its space
+and waits for window insets before drawing the adjacent controls.
+
+On phones with a vertical bar, freeze the landscape player before dismissal
+changes the camera-safe corner. Slide that frame over the original portrait
+page until the bar edge and horizontal insets return. Never reuse the page
+across windows, profiles, or authorization changes. Check the entire slide:
+settled Home frames alone cannot detect a temporary change in card width.
 
 The native push is the mobile detail entrance. The title or ready logo, synopsis,
 badges, actions, and rows appear as soon as each is available, without an extra
@@ -270,6 +303,14 @@ that day. Pending approval stays Requested; library availability and reported
 queue activity take precedence, including queue items with no measurable progress.
 Release days use the viewer's local calendar day, and missing dates are not guessed.
 The UIKit and SwiftUI hero renderers share the localized status and calendar symbol.
+
+On iPhone and iPad the season request icon beside Downloads appears only after
+Seerr coverage and any required local episode checks resolve. These checks stay
+off the browsing path and never block the page. On iOS 26 and later, the native
+toolbar expands its shared glass around the late request icon. If coverage
+arrives during a navigation push, only the toolbar insertion waits for native
+entry to finish. Returning to the same page does not replay the entrance.
+Reduce Motion skips it.
 
 ## Inventory failures
 
@@ -389,6 +430,12 @@ records on both platforms; error dialogs, playback routing and timeouts are unch
   Home, library, Search, Related, Continue Watching, season/context-menu and
   deep-link entry retain their episode/season selection without changing that
   subject, including the first paint while parent metadata is loading.
+  Media-share episode cards keep their local NFO plots. Opening a season
+  fills missing plots by exact series ID and episode number, in season batches
+  rather than one request per card. TMDb can supply localized text; TVmaze
+  supplies English episode summaries. Changing language keeps the episode list
+  and its local plots in place; only online descriptions are fetched again.
+  This never delays browsing or Play.
   Episode descriptions stay in the browser; explicit Episode Info pages retain
   their own synopsis and ratings. On Apple TV, Episode Info uses the same
   prepared thumbnail as the rail, including series art in spoiler-placeholder

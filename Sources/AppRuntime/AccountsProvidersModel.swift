@@ -105,6 +105,30 @@ public final class AccountsProvidersModel {
     @ObservationIgnored private var sourceDiagnosticObserver: ObservationLease?
     @ObservationIgnored private var historySyncControllers: [String: (activation: String, controller: TrackerHistorySyncController)] = [:]
     public private(set) var trackerHistorySyncIsForeground = false
+    @ObservationIgnored public var activePlaybackSettings: @MainActor () -> PlaybackSettingsModel? = { nil }
+    @ObservationIgnored public weak var trackerLibraryIndex: IdentityIndexSnapshotStore?
+    @ObservationIgnored private var fallbackPlaybackSettings: PlaybackSettingsModel?
+    @ObservationIgnored private var trackerWatchHistoryLoader: TrackerWatchHistoryLoader?
+    public func bindTrackerWatchHistory(_ readers: [any TrackerHistorySyncReading],
+                                        isAuthorized: @escaping @MainActor () -> Bool) {
+        trackerWatchHistoryLoader = TrackerWatchHistoryLoader(readers: readers) { [weak self] in
+            guard let self else { return nil }
+            return (trackerWatchHistory, profilesModel.activeNamespace, isAuthorized(), trackerHistorySyncIsForeground)
+        }
+    }
+
+    public var trackerWatchHistory: TrackerWatchHistory {
+        let namespace = profilesModel.activeNamespace
+        let model: PlaybackSettingsModel
+        if let active = activePlaybackSettings(), active.namespace == namespace { model = active }
+        else if let fallbackPlaybackSettings, fallbackPlaybackSettings.namespace == namespace { model = fallbackPlaybackSettings }
+        else {
+            model = PlaybackSettingsModel(store: PlaybackSettingsStore(namespace: namespace))
+            fallbackPlaybackSettings = model
+        }
+        model.trackerWatchHistory.libraryIndex = trackerLibraryIndex
+        return model.trackerWatchHistory
+    }
 
     /// The auth token to use for an account id, preferring an in-memory Plex
     /// Home-user override over the account's stored (admin) token. Injected so the
@@ -288,7 +312,8 @@ public final class AccountsProvidersModel {
     }
 
     public func makeTrackerHistoryImportSession(
-        tracker: any TrackerHistoryReading, reconciler: WatchStateReconciler,
+        tracker: any TrackerHistoryReading, purpose: TrackerHistoryImportSession.Purpose = .enrollment,
+        reconciler: WatchStateReconciler,
         syncStore: DurableLocalStateStore? = nil,
         index: @escaping @MainActor @Sendable () -> IdentityIndexSnapshot,
         isPlexIdentityResolved: @escaping @MainActor @Sendable (String) -> Bool,
@@ -298,7 +323,7 @@ public final class AccountsProvidersModel {
         let syncTracker = tracker as? any TrackerHistorySyncReading
         let activation = syncTracker?.historyActivationID
         let session = makeTrackerHistoryImportSession(
-            purpose: .enrollment, reconciler: reconciler,
+            purpose: purpose, reconciler: reconciler,
             readSnapshot: {
                 guard let connection else { throw TrackerHistoryError.scopeChanged }
                 return try await tracker.historySnapshot(expectedConnectionID: connection)
@@ -309,7 +334,7 @@ public final class AccountsProvidersModel {
                     && (syncTracker == nil || (activation != nil && syncTracker?.historyActivationID == activation))
             }
         )
-        if let syncStore, let tracker = syncTracker, let activation,
+        if purpose == .enrollment, let syncStore, let tracker = syncTracker, let activation,
            let identity = tracker.historySyncIdentity, identity.trackerID == tracker.historySyncTrackerID,
            (tracker.historySyncNamespace ?? ProfileStore.defaultProfileID) == watchMutationServerScope.profileID {
             bindTrackerHistorySync(tracker, store: syncStore)
@@ -326,7 +351,7 @@ public final class AccountsProvidersModel {
                     supportedCategories: tracker.historySyncCategories,
                     isAuthorized: { [weak self, weak tracker] in
                         guard let self else { return false }
-                        return self.trackerHistorySyncIsForeground && isAuthorized()
+                        return self.trackerHistorySyncIsForeground && !self.trackerWatchHistory.enabled && isAuthorized()
                             && !self.pendingHistorySyncRevocations.contains(.init(
                                 profileID: scope.profileID, trackerID: identity.trackerID
                             ))
@@ -402,6 +427,37 @@ public final class AccountsProvidersModel {
         if !foreground { stopTrackerHistorySync() }
     }
 
+    public func makeTrackerHistoryExportSource(
+        reconciler: WatchStateReconciler,
+        isPlexIdentityResolved: @escaping @MainActor @Sendable (String) -> Bool,
+        isAuthorized: @escaping @MainActor @Sendable () -> Bool
+    ) -> TrackerServerHistorySource {
+        let scope = watchMutationServerScope
+        let current: @MainActor @Sendable () -> Bool = { [weak self] in
+            guard let self, isAuthorized(), !self.trackerWatchHistory.enabled,
+                  self.watchMutationServerScope == scope else { return false }
+            return self.isCurrentWatchMutationServerScope(scope, isPlexIdentityResolved: isPlexIdentityResolved)
+        }
+        return TrackerServerHistorySource(
+            scope: scope, accounts: trackerHistoryDestinations(scope),
+            resolveProvider: { [weak self] id in
+                guard current(), let provider = self?.provider(forAccountID: id) else { throw TrackerHistoryError.scopeChanged }
+                return provider
+            },
+            isAuthorized: current, isPlaying: { accountID, itemID in
+                await reconciler.isLiveSession(accountID: accountID, itemID: itemID, serverScope: scope)
+            }
+        )
+    }
+
+    private func trackerHistoryDestinations(_ scope: WatchMutationServerScope) -> [TrackerHistoryImportSession.Destination] {
+        scope.accounts.compactMap { identity -> TrackerHistoryImportSession.Destination? in
+            guard let account = accounts.first(where: { $0.id == identity.accountID }) else { return nil }
+            let homeName = profilesModel.activeProfile.homeUserBinding(forPlexAccount: account.id)?.name
+            return .init(account: account, userName: homeName)
+        }
+    }
+
     private func makeTrackerHistoryImportSession(
         purpose: TrackerHistoryImportSession.Purpose, reconciler: WatchStateReconciler,
         scope selectedScope: WatchMutationServerScope? = nil,
@@ -412,13 +468,10 @@ public final class AccountsProvidersModel {
     ) -> TrackerHistoryImportSession {
         let scope = selectedScope ?? watchMutationServerScope
         let contextScope = watchMutationServerScope
-        let destinations = scope.accounts.compactMap { identity -> TrackerHistoryImportSession.Destination? in
-            guard let account = accounts.first(where: { $0.id == identity.accountID }) else { return nil }
-            let homeName = profilesModel.activeProfile.homeUserBinding(forPlexAccount: account.id)?.name
-            return .init(account: account, userName: homeName)
-        }
+        let destinations = trackerHistoryDestinations(scope)
         let current: @MainActor @Sendable () -> Bool = { [weak self] in
-            guard let self, isAuthorized(), self.watchMutationServerScope == contextScope else { return false }
+            guard let self, isAuthorized(), !self.trackerWatchHistory.enabled,
+                  self.watchMutationServerScope == contextScope else { return false }
             return self.isCurrentWatchMutationServerScope(scope, isPlexIdentityResolved: isPlexIdentityResolved)
         }
         return TrackerHistoryImportSession(
@@ -618,7 +671,7 @@ public final class AccountsProvidersModel {
         for account: Account,
         token: String
     ) -> ProviderResolutionContext {
-        let localMediaContext = [.mediaShare, .iptv, .plex].contains(account.server.provider)
+        let localMediaContext = account.server.provider.supportsVideoHistoryProjection
             ? LocalMediaContext(
                 accountID: account.id,
                 profileID: profilesModel.activeProfileID,
@@ -666,8 +719,13 @@ public final class AccountsProvidersModel {
             accountID: account.id,
             credentialRevision: revision,
             localMediaContext: localMediaContext,
+            trackerWatchHistory: account.server.provider.supportsVideoHistoryProjection ? trackerWatchHistory : nil,
             cloudTokenResolver: cloudTokenResolver, embyConnectionToken: embyConnectionToken
         )
+    }
+
+    public func trackerWatchHistory(forProfileID id: String) -> TrackerWatchHistory? {
+        profilesModel.activeProfileID == id ? trackerWatchHistory : nil
     }
 
     /// Resolves a provider through the registry, logging any resolution error
@@ -858,13 +916,14 @@ public final class AccountsProvidersModel {
             registry.updateServerAddresses(accountID: addressAccountID,
                                            alternatives: account.server.alternateConnectionURLs ?? [])
         } else {
-            // Silo locators refer to grants owned by the instance that negotiated
-            // them. An unchanged login must survive refreshes on either side of start.
+            // Silo grants, IPTV relays and active share views depend on provider identity.
             let retained = updated.compactMap { account -> ProviderResolutionContext? in
-                guard account.server.provider == .silo, viewer == lastReloadedViewer,
+                let isMediaShare = account.server.provider == .mediaShare
+                guard [.mediaShare, .silo, .iptv].contains(account.server.provider), viewer == lastReloadedViewer,
                       localProviders == nil, !accountSelectionIsUnavailable,
                       activeAccountIDs.contains(account.id), selectedIDs.contains(account.id),
-                      let token = tokenResolver(account.id), !token.isEmpty else { return nil }
+                      // Guest shares expose a confirmed, empty credential.
+                      let token = tokenResolver(account.id), isMediaShare || !token.isEmpty else { return nil }
                 return providerResolutionContext(for: account, token: token)
             }
             registry.invalidateCache(preserving: retained)

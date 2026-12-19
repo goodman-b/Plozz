@@ -35,6 +35,7 @@ struct PlayerLayoutFixture: View {
         let model = PlayerViewModel(
             provider: provider, itemID: episode.id, episodeItem: episode,
             streamingOptions: Self.populated ? .init(quality: .hd1080) : nil,
+            preferencesStore: PlaybackPreferencesStore(namespace: "player-layout-fixture"),
             playlistContext: isContinueWatching ? nil : playlist
         )
         if isContinueWatching {
@@ -59,6 +60,15 @@ struct PlayerLayoutFixture: View {
             ? [] : [.playbackSpeed]
         if ProcessInfo.processInfo.arguments.contains("--playback-menu") {
             model.controls.engineCapabilities.formUnion([.videoZoom, .dialogEnhance])
+        }
+        if ProcessInfo.processInfo.arguments.contains("--circadian-schedule") {
+            let defaults = UserDefaults(suiteName: "CircadianScheduleFixture.\(UUID().uuidString)")!
+            let profile = NightShiftSettingsModel(store: NightShiftSettingsStore(defaults: defaults))
+            if ProcessInfo.processInfo.arguments.contains("--circadian-always-on") {
+                profile.settings.isEnabled = true
+                profile.settings.scheduleMode = .alwaysOn
+            }
+            model.controls.circadian = profile
         }
         if Self.populated {
             model.controls.audioOptions = TrackMenuBuilder.audioOptions(
@@ -143,6 +153,11 @@ struct PlayerLayoutFixture: View {
             }
         }
         .statusBarHidden()
+        .background {
+            if let profile = model.controls.circadian {
+                Color.clear.installNightShiftOverlay(profile)
+            }
+        }
         .onChange(of: model.controls.isScrubbing) { _, active in
             if active { scrubStarts += 1 }
         }
@@ -346,6 +361,7 @@ struct PlayerLayoutFixture: View {
                 }
             }
             .task { if PlayerLayoutFixture.populated { await tracks.start() } }
+            .modifier(SpatialBoostAlert(prompt: tracks.audioEffects.spatialBoostPrompt, resolve: tracks.resolveSpatialBoost))
             .onDisappear { tracks.stop() }
         }
     }
@@ -357,7 +373,26 @@ struct PlayerLayoutFixture: View {
         static let captions: [MediaTrack] = [.init(id: 2, kind: .subtitle, displayTitle: "English", language: "en", codec: "srt")]
         var status = VideoEngineStatus.ready
         var isPaused = false
-        let capabilities: PlayerEngineCapabilities = [.videoZoom]
+        let capabilities: PlayerEngineCapabilities = ProcessInfo.processInfo.arguments.contains("--boost-menu")
+            ? [.videoZoom, .volumeBoost, .surroundVolumeBoost] : [.videoZoom]
+        var volumeBoost = PlayerVolumeBoost.off
+        var spatialBoostPrompt: SpatialBoostPrompt?
+        func setVolumeBoost(_ boost: PlayerVolumeBoost, replacingSpatialAudio: Bool) {
+            if boost == .double, replacingSpatialAudio {
+                spatialBoostPrompt = SpatialBoostPrompt(trackID: 1, level: boost)
+                return
+            }
+            // Leave one request unapplied to exercise the native menu during preroll.
+            guard boost != .quarter else { return }
+            Task { @MainActor [weak self] in
+                self?.volumeBoost = boost
+                self?.onTracksChanged?()
+            }
+        }
+        func resolveSpatialBoost(_ prompt: SpatialBoostPrompt, keepOn: Bool) {
+            spatialBoostPrompt = nil
+            volumeBoost = keepOn ? prompt.level : .off
+        }
         let currentTime: TimeInterval = 10
         let duration: TimeInterval = 0
         let furthestObservedPosition: TimeInterval = 10

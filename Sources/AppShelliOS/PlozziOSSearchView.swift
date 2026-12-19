@@ -39,6 +39,7 @@ struct PlozziOSSearchAudience: Hashable {
     let libraryScope: String
     let disabledLibraryKeys: Set<String>
     let allowsDiscovery: Bool
+    let online: Bool
     let isKids: Bool
     let seerRevision: UUID?
 
@@ -46,9 +47,9 @@ struct PlozziOSSearchAudience: Hashable {
         libraryScope = app.navigationLibrariesScopeKey
         disabledLibraryKeys = app.settings.homeVisibility.visibility.disabledKeys
         isKids = app.profiles.activeProfile.isKids
-        allowsDiscovery = app.isActiveProfileAuthorized && !app.isOfflineMode && !app.isChangingOfflineMode
+        online = !app.isOfflineMode && !app.isChangingOfflineMode
             && !OfflineMode.shared.isEnabled && app.offlineMode.hasNetworkConnection != false
-            && !isKids
+        allowsDiscovery = app.isActiveProfileAuthorized && online && !isKids
             && app.settings.navigation.showsDiscoverInSearch
         seerRevision = allowsDiscovery ? app.seerService.connectionRevision : nil
     }
@@ -121,6 +122,11 @@ private struct PlozziOSSearchPage: View {
             identitySources: appModel.identityIndex.identitySourcesProvider,
             titleIndex: appModel.identityIndex.identitySnapshotStore,
             disabledLibraryKeys: { [weak appModel] in appModel?.settings.homeVisibility.visibility.disabledKeys ?? [] },
+            libraryIsCurrent: { [weak appModel] in
+                guard let appModel else { return false }
+                return appModel.isActiveProfileAuthorized && audience == .init(appModel)
+            },
+            searchesStudioCredits: audience.online,
             seerSearch: search, seerRequestAvailability: availability
         ))
     }
@@ -131,7 +137,8 @@ private struct PlozziOSSearchPage: View {
         let isEditing = isSearchPresented || hasQuery
         let showsRecents = isEditing && !hasQuery
         let isActive = isFrontmost && isVisible && scenePhase == .active && !appModel.isSettingsPresented
-        let browse = audience.allowsDiscovery && isActive && !isEditing
+        // Lay out the first rail with the heading. Only its network work needs onAppear.
+        let browse = audience.allowsDiscovery && isFrontmost && !isEditing && !appModel.isSettingsPresented
             ? browseState.value(forKey: locale.identifier) {
                 audience.makeBrowseModel(appModel: appModel, language: locale.identifier)
             } : browseState.existingValue(forKey: locale.identifier)
@@ -160,7 +167,7 @@ private struct PlozziOSSearchPage: View {
                             ContentUnavailableView(
                                 "Search your libraries",
                                 systemImage: "magnifyingglass",
-                                description: Text("Find titles, cast, and crew across your libraries.")
+                                description: Text("Search by movie, show, person, or studio.")
                             )
                             .padding(.top, fieldBarHeight)
                         } else {
@@ -225,7 +232,7 @@ private struct PlozziOSSearchPage: View {
             if isActive { isSearchFocused = true }
         }
         .onChange(of: SearchPolicy.normalized(viewModel.query)) { _, _ in selection = .topResults }
-        .task(id: SearchRequest(query: viewModel.query, revision: revision, isActive: isActive)) {
+        .task(id: SearchRequest(query: viewModel.query, revision: revision, historyRevision: viewModel.watchHistoryRevision, isActive: isActive)) {
             guard isActive else { return }
             await viewModel.search()
         }
@@ -251,6 +258,7 @@ private struct PlozziOSSearchPage: View {
     private struct SearchRequest: Equatable {
         let query: String
         let revision: Int
+        let historyRevision: UInt64?
         let isActive: Bool
     }
 
@@ -501,8 +509,6 @@ private struct PlozziOSSearchTitle: View {
 }
 
 private struct PlozziOSSearchFieldBar: View {
-    @Environment(\.themePalette) private var palette
-    @Environment(\.plozzReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var query: String
     @FocusState.Binding var isFocused: Bool
@@ -512,8 +518,11 @@ private struct PlozziOSSearchFieldBar: View {
 
     var body: some View {
         ZStack(alignment: .trailing) {
-            searchField
-                .padding(.trailing, isActive ? PlozziOSPageHeaderLayout.actionDiameter + PlozziOSPageHeaderLayout.actionSpacing : 0)
+            PlozziOSSearchField(
+                Text("Movies, shows, people, and studios"), query: $query, isFocused: $isFocused,
+                label: Text("Search your libraries"), showsGlass: showsGlass
+            )
+            .padding(.trailing, isActive ? PlozziOSPageHeaderLayout.actionDiameter + PlozziOSPageHeaderLayout.actionSpacing : 0)
             cancelButton
                 .opacity(isActive ? 1 : 0)
                 .scaleEffect(isActive || reduceMotion ? 1 : 0.85)
@@ -524,65 +533,10 @@ private struct PlozziOSSearchFieldBar: View {
         .padding(.bottom, 10)
     }
 
-    private var searchField: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .plozzForeground(.secondary)
-            TextField(
-                "Movies, shows, and people",
-                text: $query,
-                prompt: Text("Movies, shows, and people").foregroundColor(palette.secondaryText)
-            )
-            .focused($isFocused)
-            .textFieldStyle(.plain)
-            .foregroundStyle(palette.primaryText)
-            .autocorrectionDisabled()
-            .submitLabel(.search)
-            .accessibilityLabel("Search your libraries")
-            if !query.isEmpty {
-                Button {
-                    query = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .plozzForeground(.secondary)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Clear search")
-            }
-        }
-        .padding(.horizontal, 12)
-        .frame(minHeight: 44)
-        .background { fieldBackground }
-        .contentShape(Capsule())
-        .onTapGesture { isFocused = true }
-        .frame(maxWidth: .infinity)
-    }
-
     private var cancelButton: some View {
         Button("Cancel search", systemImage: "xmark", action: cancel)
             .plozziOSPageAction()
     }
-
-    @ViewBuilder
-    private var fieldBackground: some View {
-        let flat = Color.clear.settingsGroupSurface(in: Capsule())
-        if #available(iOS 26.0, *), !reduceTransparency {
-            // Keep both surfaces mounted; replacing the field on focus loses
-            // its first responder and can interrupt typing.
-            ZStack {
-                flat.animation(surfaceTransition) { $0.opacity(showsGlass ? 0 : 1) }
-                Color.clear
-                    .glassEffect(.regular, in: Capsule())
-                    .animation(surfaceTransition) { $0.opacity(showsGlass ? 1 : 0) }
-            }
-        } else {
-            flat
-        }
-    }
-
-    private var surfaceTransition: Animation? { reduceMotion ? nil : .smooth(duration: 0.4) }
 }
 
 private struct PlozziOSSearchResultRow: View {

@@ -19,6 +19,7 @@ class FakeMediaProvider: MediaProvider, InteractiveBrowseActivityReporting,
     SupplementalStreamFactsProviding, @unchecked Sendable {
     let kind: ProviderKind
     let session: UserSession
+    var trackerWatchHistory: TrackerWatchHistory?
     var playbackInventoryRequiresEnrichment = false
     var playbackItemHandler: (@Sendable (String) async throws -> MediaItem)?
 
@@ -183,6 +184,12 @@ class FakeMediaProvider: MediaProvider, InteractiveBrowseActivityReporting,
         return recommendationHubs
     }
     var latestGate: (@Sendable () async -> Void)?
+    private var _latestLibraryIDs: [String]?
+    var latestLibraryIDs: [String]? { withLock { _latestLibraryIDs } }
+    func latest(limit: Int, inLibraries libraryIDs: [String]?) async throws -> [MediaItem] {
+        withLock { _latestLibraryIDs = libraryIDs }
+        return try await latest(limit: limit)
+    }
     func latest(limit: Int) async throws -> [MediaItem] {
         await latestGate?()
         if let latestError { throw latestError }

@@ -330,11 +330,16 @@ Upcoming rows default to artwork cards. On iPhone and iPad their
 artwork matches landscape Continue Watching's series-artwork width, height,
 and gaps at the same density and text size. Apple TV retains its 4:3 layout. Like Continue Watching,
 they mirror the bottom edge of the picture beneath the logo (or text title),
-release cue, and date. Only the reflection softens; Reduce
-Transparency keeps it sharp. The release cue sits 12 pt below the logo or
+release cue, and date. The mirror starts at the same height proportion as on
+landscape Continue Watching cards, regardless of footer text size. The join stays
+sharp; the reflection gradually softens near its foot. Reduce Transparency keeps
+the whole reflection sharp. The release cue sits 12 pt below the logo or
 fallback title. It uses the same text size as Continue Watching's episode
 label, but with medium rather than semibold weight.
 A subtle gradient replaces a solid text background.
+On iPhone and iPad, Home remembers each artwork row's leading release while the
+page is open. If a refresh temporarily removes the row, it reopens on that
+release when it is still present, without retaining the old feed.
 The date has two lines: an abbreviated weekday for the viewer’s current calendar
 week, or an abbreviated month otherwise, above the day number. The lines align
 at their visible trailing edges, including for narrow digits. The number always
@@ -538,7 +543,8 @@ library-scoped Latest feed in server order. A new episode can move an existing
 show to the front without changing its series creation date. The library grid's
 explicit Date Added sort still uses the item's own date.
 
-Screens & Navigation > Home > Filtering offers **Recently Added** under
+**Filtering** in Customize Home on Apple TV or **Edit Home > Home options**
+on iPhone and iPad offers **Recently Added** under
 **Hide watched content**, off by default and saved per profile. The shared presentation policy covers combined,
 per-library, and typed server-authored Recently Added rows on TV and mobile. It leaves
 Continue Watching, Next Up, Watchlist, collections, hero, and Top Shelf unchanged.
@@ -587,6 +593,14 @@ failure does not replace a successful history response with that failure.
 
 ## History failures
 
+In tracker-only mode, `TrackerHistoryFeed` verifies playable matches against
+the viewer's libraries. A failed title batch or show lookup does not discard
+other verified matches. Only complete episode rosters can supply a show.
+The scan stops issuing reads on a rate limit or a second recoverable failure.
+If the requested shelf has no usable matches after a failure, it reports the
+error rather than showing an empty shelf. Cancellation and access denials
+never publish partial results. No failure falls back to server watch history.
+
 Home Continue Watching failures use the existing Details / Try Again actions on
 TV (including focus-following layouts), iPhone and iPad. The report follows the
 same failed source as the visible error and retains bounded, task-scoped HTTP,
@@ -597,9 +611,37 @@ server addresses, credentials, media IDs/titles or response bodies.
 
 ## Row customization
 
-- **Home row customization** — Settings > Screens & Navigation > Customize Home > Rows
-  uses the same arrangement editor on TV, iPhone and iPad. Tap a row to configure
-  it, Edit to reorder or remove it, or Add row to choose a collection or another existing feed.
+- **Edit Home on iPhone and iPad** — Open the profile menu on Home and choose
+  **Edit Home**. **Settings** still opens the whole app’s settings. Tap a preview
+  to configure it, hold and drag a row to reorder it, or use the accessibility
+  actions to move it up or down. Dragging lifts a single solid card and its
+  minus button, leaving an empty slot. Hold near an edge to scroll. The order
+  is saved only on drop. The minus removes a row or the fixed hero;
+  **Undo** restores the last removal. Preview cards have 16-point inner insets
+  and 20-point gaps matching the page margins. Each movable row tilts and
+  drifts on both axes with independent phases. The fixed Hero stays still and
+  previews the current slide across the card, without playback controls or
+  trailers. Home shrinks into the editor and expands back on **Done**.
+  Continue Watching stays editable when empty. Its empty message stays visible
+  through reorder refreshes until a live result supplies titles or reports a failure.
+  The top-left **Add row** menu is text-only: **Custom row**, **Existing row**
+  when available, and **Hero** when disabled. If only **Custom row** is available,
+  it opens directly. As the sheet closes, the visible row preview or selected
+  entry moves into its slot in Edit Home. Adjacent rows give way and spring back.
+  The editor keeps the saved preview until Home publishes the row, including
+  an empty or failed result, or its source or viewer changes. The sample never
+  enters the persisted Home snapshot. Reduce Motion skips the
+  rocking, arrival animation and zoom. **Home options** lets you choose a row
+  preset, shuffle rows, show or hide the Hero and hide watched content without
+  opening another page. **Pinned rows** appears when shuffle is on.
+  **Customize hero** and **Card labels** open their detailed settings.
+  Editing uses the saved order even when Home shuffles daily. **Done** returns
+  to the same row when it has content.
+- **Home row customization** — Settings > Customize Home on Apple TV and
+  Settings > Edit Home on iPhone and iPad edit the same profile arrangement.
+  On mobile, Settings opens the same visual editor as Home without creating
+  a second feed. Tap a row to configure it, hold and drag to reorder it,
+  or use Add row to choose a collection or another existing feed.
   Layout/Hero and Card labels have separate destinations. Rows from different
   libraries can be interleaved, reordered or hidden, including the Libraries
   tiles. `HomeRowCustomization` stores typed identity, order and explicit
@@ -660,10 +702,11 @@ server addresses, credentials, media IDs/titles or response bodies.
   Native content requests batch by account and library so several Plex rows
   reuse one promoted-hub response. Sharing lasts only for that refresh; it never
   leaves Next Up stale behind a cross-refresh item cache.
-  Continue Watching admits ordinary resume positions at 5% of duration, bounded
-  between 5 and 60 seconds (60 seconds when duration is unknown). Saving resume
-  progress is independent of this visibility threshold. Detail and card progress
-  indicators use the same minimum, so brief plays still look unstarted. A
+  Plex, Jellyfin, Emby and Silo decide membership in their own Continue Watching
+  and Next Up feeds. Plozz keeps the reported position, even after a few seconds.
+  A local or unconfirmed resume earns a card at 5% of duration, bounded between
+  5 and 60 seconds (60 seconds when duration is unknown). Detail and card progress
+  indicators use that minimum independently, so brief plays still look unstarted. A
   percentage-only item uses its runtime when available; without either a position
   or duration, its reported progress is retained. Unstarted Next Up episodes
   remain eligible; trailers never enter the row or propagate watch state to their
@@ -738,7 +781,10 @@ server addresses, credentials, media IDs/titles or response bodies.
   Name, Date Added, Release Date or Runtime with a direction, plus movie/show and
   Unwatched/In Progress filters. Preview, Home and the initial grid use the same
   query. Source order preserves curated playlists; the TV Shows filter includes
-  seasons and episodes in feeds that admit them. A Watchlist-only row uses its
+  seasons and episodes in feeds that admit them. Name sorts those cards under
+  their show when known; the item's own sort name orders cards within the same
+  show. This does not change library Browse or the shelf's default order.
+  A Watchlist-only row uses its
   saved-added dates rather than library-added dates.
   Explicit queries read complete membership before projecting results, not just
   the first page. Large sources consequently cost more network I/O and memory.
@@ -793,9 +839,8 @@ server addresses, credentials, media IDs/titles or response bodies.
   Auto/Posters/Landscape cover layout. Overrides are profile-scoped and keyed
   independently by Home row or account/library/browser/Recommended row. Browsers
   resolve Auto from the initial page and retain that shape through later pages.
-  Cover layout controls live only in Settings: Customize Libraries owns each
-  library's collection browser and Recommended rows; Customize Home owns Home
-  rows. Browse headers contain query controls, not cover appearance controls.
+  Edit library on mobile and Libraries customization on TV own each library's
+  collection browser and Recommended rows. Home rows keep their own cover choices.
   Landscape collection covers still open the collection, never direct playback.
   Collection definitions persist with the profile separately from arrangement:
   removing a row or choosing a preset retains its configuration in Add row.
@@ -884,12 +929,18 @@ server addresses, credentials, media IDs/titles or response bodies.
 
 ## Home loading
 
+Apple TV can preload Home behind the startup logo after profile authorization.
+Rehosting the tab keeps that load; locking the profile or changing its account
+scope retires it. Late provider responses must not update the retired Home.
+
 On iPhone and iPad, the loading and loaded Home layouts share the hero visibility
 gate. Disabling the hero or deselecting all its sources removes both the carousel
 and its placeholder, including the reserved height. Only an active hero extends
 under the top safe area; a rows-only Home keeps its first row below navigation.
 On compact Home, the first layout after profile selection places the hero behind
-the status bar and the profile button below it. While a selected title's artwork
+the status bar and the profile button below it. The scrolling profile menu's
+touch target extends halfway into the action spacing without enlarging the
+glass, so the artwork underneath does not claim taps at its edges. While a selected title's artwork
 loads, a single fill occupies the final artwork frame; only a real picture gets
 reflected. The metadata, actions and following row do not wait for the picture.
 The Home artwork, legibility scrim, and dissolve mask share window-wide bounds,
@@ -934,9 +985,10 @@ stays outside the artwork layout slot. Poster caption travel reserves at least
 reflowing the row or changing animation timing. Native library grids use the
 same resting gap and focus travel; playback-panel and circular-tile captions
 retain their own geometry.
-Native TV library covers use the same opaque rectangular artwork surface as media
-cards, including UIKit's moving edge highlight, enlargement, tilt, and small internal
-crop. Transparent server reflections fade onto the shared dark card backing rather
+Native TV library covers use the same artwork surface as media cards, including
+UIKit's moving highlight, enlargement and tilt. On legacy tvOS 26 hardware,
+rounded pixels keep the cover corners visible during tilt. Transparent server
+reflections fade onto the shared dark card backing rather
 than into the page. Cached source artwork retains its alpha for mobile and custom
 focus styles; only the native TV presentation is flattened.
 Transport marks stack the complete drive symbol above their label with balanced
@@ -949,7 +1001,7 @@ remain asynchronous and off the main thread.
 Keys include the Home profile scope, account, effective server user, library and
 credential revision. No authenticated artwork URLs are persisted by this cache.
 Focus changes do not reload or compose artwork. Native TV posters prepare their
-opaque presentation from the same cached source bitmap used by mobile/custom cards.
+presentation from the same cached source bitmap used by mobile/custom cards.
 Captions and provider marks remain outside the focused artwork.
 
 Home gives inventory, each global feed, and per-library rows independent queues
@@ -971,6 +1023,11 @@ and authoritative-empty handling.
 If library visibility changes while a load is in flight, the model replaces the
 obsolete load even when Home's view-owned task is absent. Discarding stale
 results must never strand a row on loading placeholders.
+
+Opening Watchlist or returning to Plozz refreshes the active profile's native
+watchlists, including additions made in Plex. The page can show cached titles
+while that read runs; overlapping visits do not start a second read for the
+same reconciler.
 
 Adding an owned library title to Watchlist retains its verified source and full
 presentation in memory, even when Search is the only place that loaded it.

@@ -24,6 +24,13 @@ The composition root. Wires every other module into a single running app
 and owns the top-level navigation, profile selection, and provider
 registry.
 
+Both roots expose MDBList to Settings, Home editors and media actions only for
+the authorized, non-Kids viewer once the tracker namespace matches. Offline mode
+on mobile hides the integration. A changed MDBList connection replaces the
+retained Home model, not the account scope used by Top Shelf or media links.
+Home and previews use the same scoped list reader. An unverified or managed Plex
+Home mapping cannot opt into unavailable catalog titles.
+
 ## Responsibility
 
 - `AppState` — the `@Observable @MainActor` aggregate root. Holds the
@@ -46,7 +53,9 @@ registry.
   (`shouldStorePreferencesForCurrentUser`) for the `user-management`
   entitlement.
 - `AddAccountView` — first-run "add another server" flow that routes
-  into `FeatureDiscovery` and `FeatureAuth`.
+  into `FeatureDiscovery` and `FeatureAuth`. First-run provider selection,
+  diagnostics consent and mobile setup import use the shared `PlozzSetupWordmark`
+  without the launch mascot.
 - `LibraryDiscoveryModel` — per-account "what libraries does this server
   expose?" coordination.
 - `MediaItemActionCoordinator` — the cross-feature action bus (play,
@@ -139,6 +148,8 @@ registry.
   narrow typed library results.
   Available now requires verified access through the
   active profile's enabled libraries, never Seerr's global availability alone.
+  An empty or stale identity index does not prevent Plex, Jellyfin, or Emby
+  from finding a verified local copy on a new Discover page.
   Available now hides both upcoming feeds and suspends their page requests;
   turning it off restores their retained pages or loads their first page.
   Changing filters resets each horizontal rail to its leading edge without
@@ -715,11 +726,16 @@ Return-focus capture uses the same content eligibility rules as fresh entry:
 the hero's one-point directional guards are never saved as return destinations.
 Otherwise Hero + Showcase can restore its Left guard and immediately reopen the
 sidebar instead of returning to the hero action row.
-Unchanged focus is not sufficient evidence of unused input. Focus environments
-conforming to `HorizontalNavigationInputOwning` keep horizontal adjustments,
-and presented screens keep input away from the background rail. The native
-Search controller remains eligible for its keyboard-edge handoff. Press, swipe,
-and deferred Search callbacks recheck ownership before requesting navigation.
+Unchanged focus alone does not mean a row has ended. A short swipe can leave
+focus on an interior card. Before opening, the observer checks for content
+scrolled past the leading edge and earlier focusable items on the same row,
+including shorter neighbors. It searches the nearest scroll view or, for fixed
+toolbars and headers, the control's own host. Back still opens the menu from
+any card. Focus environments conforming to `HorizontalNavigationInputOwning`
+keep horizontal adjustments, and presented screens keep input away from the
+background rail. The native Search controller remains eligible for its
+keyboard-edge handoff. Press, swipe, and deferred Search callbacks recheck
+ownership before requesting navigation.
 
 On tvOS, indirect touch-down and subsequent movement can use different coordinate
 frames inside wide scrolling rows. `SwipeTravel` anchors at the first movement

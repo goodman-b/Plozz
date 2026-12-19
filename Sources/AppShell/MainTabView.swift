@@ -21,6 +21,7 @@ import TraktService
 import SeerService
 import SimklService
 import WetrakrService
+import MDBListService
 import AniListService
 import MALService
 import LastFmService
@@ -279,7 +280,7 @@ struct MainTabView: View {
                 .accessibilityHidden(true)
                 .onChange(of: runtime.topShelf.authorizationID, initial: true) { _, authorization in
                     guard authorization != nil else { return }
-                    runtime.homeViewModel.existingValue(forKey: runtime.scopeKey)?.publishCurrentContent()
+                    runtime.homeViewModel.existingValue(forKey: runtime.modelKey)?.publishCurrentContent()
                 }
         }
     }
@@ -381,6 +382,7 @@ struct MainTabView: View {
     private var trakt: TraktService { syncServices.trakt }
     private var simkl: SimklService { syncServices.simkl }
     private var wetrakr: WetrakrService { syncServices.wetrakr }
+    @Environment(\.mdbListService) private var mdbList
     private var seer: SeerService { syncServices.seer }
     private var anilist: AniListService { syncServices.anilist }
     private var mal: MALService { syncServices.mal }
@@ -418,6 +420,7 @@ struct MainTabView: View {
     let homeRuntime: HomeTabRuntime
     var upcomingAccounts: @MainActor () -> [ResolvedAccount] = { [] }
     var upcomingWatchlist: @MainActor () -> [MediaItem] = { [] }
+    var refreshWatchlist: @MainActor () async -> Void = {}
     let isAccountIncludedInActiveProfile: (String) -> Bool
     let onSetAccountIncluded: (String, Bool) -> Void
     let onSaveProfile: (ProfileDraft) -> Void
@@ -527,6 +530,7 @@ struct MainTabView: View {
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.plozzArtworkPolicy) private var artworkPolicy
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.transientStatusPresenter) private var cinemaStatus
 
     /// The selected root tab, persisted so it survives MainTabView being torn
     /// down and rebuilt — e.g. the add-server flow swaps the whole root out for
@@ -891,7 +895,8 @@ struct MainTabView: View {
         RealtimePlaybackScrobbler(
             trakt: trakt.playbackScrobbler(),
             simkl: SimklServiceFactory.make(namespace: liveTVPreferencesNamespace).scrobbler,
-            wetrakr: wetrakr.playbackScrobbler()
+            wetrakr: wetrakr.playbackScrobbler(),
+            mdbList: mdbList?.playbackScrobbler()
         )
     }
 
@@ -1206,6 +1211,7 @@ struct MainTabView: View {
                 makeTraktHistoryImport: syncServices.makeTraktHistoryImport,
                 makeSimklHistoryImport: syncServices.makeSimklHistoryImport,
                 makeWetrakrHistoryImport: syncServices.makeWetrakrHistoryImport,
+                mdbListHistory: syncServices.mdbListHistory,
                 makeAniListHistoryImport: syncServices.makeAniListHistoryImport,
                 makeMALHistoryImport: syncServices.makeMALHistoryImport,
                 seer: seer,
@@ -1291,6 +1297,7 @@ struct MainTabView: View {
                 accounts: accounts,
                 upcomingAccounts: upcomingAccounts,
                 upcomingWatchlist: upcomingWatchlist,
+                refreshWatchlist: refreshWatchlist,
                 isProfileAuthorized: isLiveTVProfileAuthorized,
                 configuredServerCount: displayAccounts.count,
                 libraryPreferencesNamespace: liveTVPreferencesNamespace,
@@ -2032,11 +2039,15 @@ struct MainTabView: View {
             behavior: subtitleBehaviorModel.settings,
             style: subtitleStyleModel.style,
             playbackSettingsModel: playbackModel,
+            circadian: nightShiftModel,
             playbackPreferences: PlaybackPreferencesStore(namespace: liveTVPreferencesNamespace),
             spoilerSettings: spoilerModel.settings,
             subtitlePolicy: subtitlePolicyModel.resolvedPolicy(behavior: subtitleBehaviorModel.settings),
             audioPolicy: audioPolicyModel.resolvedPolicy(settings: playbackModel.settings),
             seriesTrackStore: seriesTrackStore,
+            subtitleProfileID: activeProfile.id,
+            isKids: activeProfile.isKids,
+            disabledLibraryKeys: homeVisibility.visibility.disabledKeys,
             versionPreferences: VersionPreferenceStore(namespace: liveTVPreferencesNamespace),
             scrobbler: playbackScrobbler,
             watchBridge: watchBridge,
@@ -2050,6 +2061,12 @@ struct MainTabView: View {
             // that can see both.
             onOpenPerson: openPersonFromPlayer,
             onOpenTitle: openTitleFromPlayer,
+            seer: seer,
+            cinemaActions: CinemaPreviewActionBar.factory(
+                profileID: activeProfile.id, profiles: sourceProfiles, accounts: accountsProviders,
+                isAuthorized: isLiveTVProfileAuthorized, identitySources: identitySources,
+                handler: mediaItemActionHandler, seer: seer, status: cinemaStatus
+            ),
             continueWatching: { [homeRuntime] in homeRuntime.continueWatchingRow }
         )
     }
@@ -2092,7 +2109,7 @@ struct MainTabView: View {
         )
         .environment(\.themeMusicPreviewResolver, {
             try await ThemeMusicPreviewResolver.resolve(
-                content: homeRuntime.homeViewModel.existingValue(forKey: homeRuntime.scopeKey)?.state.value,
+                content: homeRuntime.homeViewModel.existingValue(forKey: homeRuntime.modelKey)?.state.value,
                 accounts: currentAccounts()
             )
         })
@@ -2101,10 +2118,10 @@ struct MainTabView: View {
             "\(seer.connectionRevision)|\(activeProfile.id)|\(activeProfile.seerrUserID.map(String.init) ?? "admin")|\(activeProfile.seerrServerIdentity?.canonicalURL ?? "")"
         )
         .environment(heroTrailerController)
-        .environment(\.heroTrailerPlayerFactory, HeroTrailerPlayerFactory { player, surface, title, dismiss in
+        .environment(\.heroTrailerPlayerFactory, HeroTrailerPlayerFactory { player, surface, title, showsControls, dismiss in
             BorrowedTrailerPlayer(
-                player: player, surface: surface, title: title,
-                settings: playbackModel.settings, palette: resolvedPalette, onDismiss: dismiss
+                player: player, surface: surface, title: title, showsControls: showsControls,
+                playbackSettings: playbackModel, circadian: nightShiftModel, palette: resolvedPalette, onDismiss: dismiss
             )
         })
         .onChange(of: isLiveTVProfileAuthorized(), initial: true) { _, authorized in
@@ -2154,6 +2171,8 @@ struct MainTabView: View {
             libraryNavigationEntryOverride = .music
         }
         .task(id: accounts.map(\.account.id)) {
+            await homeRuntime.startupWorkGate.waitUntilReleased()
+            guard !Task.isCancelled else { return }
             onWarmIdentityIndex()
         }
         .task(id: musicProbeKey) {
@@ -2165,11 +2184,12 @@ struct MainTabView: View {
         }
         .task(id: musicProbeKey, priority: .utility) {
             guard scenePhase == .active else { return }
-            // Everything network-bound runs at LOW priority and out of the
-            // critical launch window so the Home page (movies/TV) — the first
-            // thing the user sees — always wins the launch network/CPU. The
-            // synchronous seed above already shows the tab; the probe only
-            // refreshes its presence, so it can afford to yield.
+            // Everything network-bound runs at LOW priority and after Home's
+            // initial live rows settle (or the startup fallback expires) so the
+            // Home page always wins the launch network/CPU. The synchronous seed
+            // above already shows the tab; the probe only refreshes its presence.
+            await homeRuntime.startupWorkGate.waitUntilReleased()
+            guard !Task.isCancelled, scenePhase == .active else { return }
             await musicAvailability.probe(accounts: accounts, visibility: homeVisibility.visibility)
             guard showsMusicDestination else { return }
             // Defer the heavy multi-account landing prefetch until after Home has

@@ -398,7 +398,7 @@ final class LiveTVCategorySearchInteractionTests: XCTestCase {
         let trailing: XCUIRemote.Button = rightToLeft ? .left : .right
         XCTAssertTrue(channel("Arena One", in: app).waitForExistence(timeout: 15))
 
-        for iteration in 0..<3 {
+        for iteration in 0..<4 {
             let guide = NSPredicate { _, _ in
                 self.containsFocus(self.channel("Arena One", in: app))
                     || self.containsFocus(app.buttons["Matchday Live"].firstMatch)
@@ -408,26 +408,28 @@ final class LiveTVCategorySearchInteractionTests: XCTestCase {
             ), .completed, app.debugDescription)
             XCTAssertTrue(categories.waitForNonExistence(timeout: 5),
                           "Begin each handoff with the category pane collapsed.")
-            // Move from programme content to the channel's leading control first.
-            if containsFocus(app.buttons["Matchday Live"].firstMatch) {
-                XCUIRemote.shared.press(leading)
-            }
-            if iteration == 1 {
-                XCUIRemote.shared.press(leading, forDuration: 0.4)
+            if iteration == 0 || iteration == 3 {
+                XCUIRemote.shared.press(.menu)
             } else {
-                XCUIRemote.shared.press(leading)
+                if containsFocus(app.buttons["Matchday Live"].firstMatch) {
+                    XCUIRemote.shared.press(leading)
+                }
+                if iteration == 1 {
+                    XCUIRemote.shared.press(leading, forDuration: 0.4)
+                } else {
+                    XCUIRemote.shared.press(leading)
+                }
             }
             XCTAssertTrue(categories.wait(for: \.hasFocus, toEqual: true, timeout: 5),
-                          "One leading-edge press must reveal and focus categories, without another press. \(app.debugDescription)")
+                          "One Back or leading-edge press must reveal and focus categories. \(app.debugDescription)")
             XCTAssertFalse(navigation.isEnabled, "Opening categories must not expand pinned navigation.")
+            if iteration == 3 { break }
             capture("pinned-navigation-stays-collapsed-at-categories", in: app)
             assertPinnedNavigationRoundTrip(
                 in: app, from: categories, opening: iteration == 1 ? .menu : leading, returning: trailing
             )
             XCUIRemote.shared.press(trailing)
         }
-        XCUIRemote.shared.press(.menu)
-        XCTAssertTrue(app.buttons["live-tv-search"].wait(for: \.hasFocus, toEqual: true, timeout: 5))
         XCUIRemote.shared.press(.menu)
         XCTAssertTrue(navigation.wait(for: \.isEnabled, toEqual: true, timeout: 5),
                       "Back must retain the guide-to-controls-to-navigation path.")
@@ -742,11 +744,9 @@ final class LiveTVCategorySearchInteractionTests: XCTestCase {
             for: \.label, toEqual: "Frame: ready", timeout: 10
         ), app.staticTexts["category-preview-frame"].label)
         let fullscreen = app.buttons["live-channel-fullscreen"]
-        if !fullscreen.isHittable {
-            preview.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.25)).tap()
-        }
+        app.buttons["Show controls"].tap()
         let playPause = app.buttons["live-channel-play-pause"]
-        XCTAssertTrue(playPause.exists)
+        XCTAssertTrue(playPause.waitForExistence(timeout: 5))
         playPause.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         XCTAssertTrue(app.buttons["Play"].waitForExistence(timeout: 5))
         capture("channel-tap-starts-top-preview", in: app)
@@ -784,6 +784,8 @@ final class LiveTVCategorySearchInteractionTests: XCTestCase {
             for: \.label, toEqual: "Frame: ready", timeout: 10
         ))
         let playPause = app.buttons["live-channel-play-pause"]
+        XCTAssertFalse(playPause.exists)
+        app.buttons["Show controls"].tap()
         XCTAssertTrue(playPause.waitForExistence(timeout: 5))
         playPause.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         XCTAssertTrue(app.buttons["Play"].waitForExistence(timeout: 5))
@@ -803,6 +805,10 @@ final class LiveTVCategorySearchInteractionTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["category-preview-loads"].wait(
             for: \.label, toEqual: "Loads: 2", timeout: 10
         ))
+        // A paused replacement may have no frame until the viewer resumes it.
+        let resume = app.buttons["Play"]
+        XCTAssertTrue(resume.waitForExistence(timeout: 5))
+        resume.tap()
         XCTAssertTrue(app.staticTexts["category-preview-frame"].wait(
             for: \.label, toEqual: "Frame: ready", timeout: 10
         ))
@@ -821,6 +827,8 @@ final class LiveTVCategorySearchInteractionTests: XCTestCase {
             for: \.label, toEqual: "Frame: ready", timeout: 10
         ))
         let playPause = app.buttons["live-channel-play-pause"]
+        XCTAssertFalse(playPause.exists)
+        app.buttons["Show controls"].tap()
         XCTAssertTrue(playPause.waitForExistence(timeout: 5))
         playPause.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         XCTAssertTrue(app.buttons["Play"].waitForExistence(timeout: 5))
@@ -839,9 +847,8 @@ final class LiveTVCategorySearchInteractionTests: XCTestCase {
             for: \.label, toEqual: "Frame: ready", timeout: 10
         ))
         let fullscreen = app.buttons["live-channel-fullscreen"]
-        if !fullscreen.isHittable {
-            preview.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.25)).tap()
-        }
+        app.buttons["Show controls"].tap()
+        XCTAssertTrue(fullscreen.waitForExistence(timeout: 5))
         fullscreen.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         waitForPresentation("Fullscreen", preview: preview)
         let loads = app.staticTexts["category-preview-loads"].label

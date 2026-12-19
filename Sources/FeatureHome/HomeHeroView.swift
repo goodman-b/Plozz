@@ -1075,7 +1075,7 @@ struct HomeHeroView: View {
                     // label text ("[Sei](url)" → "Sei") — never leak raw brackets
                     // or a URL into the hero. (iPadOS renders tappable links; this
                     // hero is tvOS-only.)
-                    Text(heroText.overviewPlainText)
+                    Text(heroText.overviewWithoutLinks)
                         .font(.system(size: PlozzTypography.heroDescription.scaled(by: textScale).pointSize))
                         .foregroundStyle(.primary)
                         .lineSpacing(PlozzTypography.heroDescription.scaled(by: textScale).lineSpacing)
@@ -1091,7 +1091,7 @@ struct HomeHeroView: View {
                     let presentation = HeroPresentation(item: item, artworkStyle: .landscape, surface: .home)
                     RatingsBadgeRow(
                         ratings: settings.ratingPreferences.headerRatings(
-                            from: item.ratings, isAnime: presentation.isAnime, hidesRatings: false
+                            from: item.ratings, kind: presentation.kind, isAnime: presentation.isAnime, hidesRatings: false
                         ),
                         familyGuidanceAge: settings.ratingPreferences.headerFamilyGuidanceAge(
                             from: presentation.familyGuidanceAge, hidesRatings: false

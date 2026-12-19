@@ -156,6 +156,9 @@ struct BaseItemDto: Decodable {
     let ExtraType: String?
     let LocationType: String?
     let MediaType: String?
+    let PlayAccess: String?
+    let IsPlaceHolder: Bool?
+    let IsFolder: Bool?
     /// Provider-native playback capability for this item.
     let SupportsResume: Bool?
     let CollectionType: String?
@@ -188,9 +191,20 @@ struct BaseItemDto: Decodable {
     /// Production studios (e.g. `MAPPA`, `Wit Studio`). Present only when
     /// `Studios` is requested in `Fields`.
     let Studios: [NamedReferenceDto]?
-    /// Free-form tags the server/metadata provider attached (e.g. `Isekai`,
-    /// `Shounen`). Present only when `Tags` is requested in `Fields`.
+    /// Emby can return named references instead of, or alongside, flat tags.
     let Tags: [String]?
+    let TagItems: [NamedReferenceDto]?
+
+    var tagNames: [String] {
+        guard let TagItems, !TagItems.isEmpty else { return Tags ?? [] }
+        var seen = Set<String>()
+        return ((Tags ?? []) + TagItems.compactMap(\.Name)).compactMap { value in
+            let name = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, seen.insert(name.lowercased()).inserted else { return nil }
+            return name
+        }
+    }
+
     /// Short marketing taglines. Present only when `Taglines` is requested in
     /// `Fields`.
     let Taglines: [String]?
@@ -271,12 +285,28 @@ struct NameGuidPairDto: Decodable {
     let Id: String?
 }
 
-/// A named reference whose identifier is intentionally ignored. Jellyfin emits
-/// studio ids as GUID strings, while Emby defines `Studios` as `NameLongIdPair`
-/// with integer ids. Plozz only displays the studio name, so decoding just that
-/// shared field preserves both schemas without weakening artist-id typing.
+/// Jellyfin uses GUID strings; Emby can return the same studio ID as a string
+/// in `/Studios` and an integer on the movie. Never round-trip it through Double.
 struct NamedReferenceDto: Decodable {
     let Name: String?
+    let Id: String?
+    let `Type`: String?
+
+    private enum CodingKeys: String, CodingKey { case Name, Id, `Type` }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        Name = try fields.decodeIfPresent(String.self, forKey: .Name)
+        self.Type = try? fields.decode(String.self, forKey: .Type)
+        Id = (try? fields.decode(String.self, forKey: .Id))
+            ?? (try? fields.decode(Int64.self, forKey: .Id)).map(String.init)
+    }
+}
+
+struct JellyfinStudioPage<Row: Decodable>: Decodable {
+    let Items: [Row]
+    let TotalRecordCount: Int?
+    let StartIndex: Int?
 }
 
 /// One cast/crew member from `BaseItemDto.People`. `Type` is the role kind
@@ -352,6 +382,7 @@ struct MediaSourceInfo: Decodable {
     let RequiresOpening: Bool?
     let RequiresClosing: Bool?
     let IsRemote: Bool?
+    let `Protocol`: String?
     let VideoType: String?
     let IsInfiniteStream: Bool?
     let Container: String?
@@ -367,6 +398,7 @@ struct MediaSourceInfo: Decodable {
     let Bitrate: Int?
     /// Per-source runtime in 100-nanosecond ticks.
     let RunTimeTicks: Int64?
+    let DefaultAudioStreamIndex: Int?
     let MediaStreams: [MediaStreamDto]?
     /// Why the server chose to transcode this source rather than direct-play it
     /// (e.g. `["SubtitleCodecNotSupported"]`, `["VideoRangeTypeNotSupported"]`,

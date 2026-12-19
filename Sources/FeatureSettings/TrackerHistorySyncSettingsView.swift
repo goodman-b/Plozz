@@ -21,6 +21,7 @@ public struct TrackerAccountSettingsRows: View {
 }
 
 public struct TrackerHistorySyncLink: View {
+    @Environment(PlaybackSettingsModel.self) private var playback: PlaybackSettingsModel?
     @MainActor private final class Entry {
         let makeSession: @MainActor () -> TrackerHistoryImportSession
         lazy var session = makeSession()
@@ -32,7 +33,8 @@ public struct TrackerHistorySyncLink: View {
     }
 
     public var body: some View {
-        if let sync = entry.session.ongoingSync, sync.hasSettingsDestination {
+        if playback?.settings.trackerOnlyWatchHistory != true,
+           let sync = entry.session.ongoingSync, sync.hasSettingsDestination {
             TrackerTwoWaySyncRows(session: entry.session, sync: sync)
         }
     }
@@ -52,30 +54,10 @@ struct TrackerHistorySyncNavigationRow: View {
         SettingsPageLink {
             TrackerHistorySyncSettingsView(session: session, sync: sync)
         } label: {
-            SettingsDisclosureLabel { TrackerTwoWaySyncLabel() }
+            SettingsDisclosureLabel { ExperimentalSettingsLabel(title: Text("2-way sync")) }
         }
         .settingsActionRow()
         .accessibilityIdentifier("tracker-history.ongoing-sync")
-    }
-}
-
-private struct TrackerTwoWaySyncLabel: View {
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-
-    var body: some View {
-        let layout = dynamicTypeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
-            : AnyLayout(HStackLayout(spacing: 8))
-        layout {
-            Text("2-way sync")
-            Text("Experimental")
-                .font(.caption.weight(.medium))
-                .settingsRowSecondary()
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(.quaternary, in: Capsule())
-        }
-        .accessibilityElement(children: .combine)
     }
 }
 
@@ -166,7 +148,9 @@ private struct TrackerTwoWaySyncRows: View {
     }
 
     @ViewBuilder private var controls: some View {
-        Toggle(isOn: Binding(get: { sync.isEnabled }, set: setEnabled)) { TrackerTwoWaySyncLabel() }
+        Toggle(isOn: Binding(get: { sync.isEnabled }, set: setEnabled)) {
+            ExperimentalSettingsLabel(title: Text("2-way sync"))
+        }
             .accessibilityIdentifier("tracker-history.sync-enabled")
             .disabled(!sync.isEnabled && sync.isBusy)
             .sheet(isPresented: $choosingLibraries, onDismiss: finishLibraryChoice) {
@@ -190,7 +174,6 @@ private struct TrackerTwoWaySyncRows: View {
             }
             #if os(iOS)
             .lineLimit(nil)
-            .padding(.vertical, MobileSettingsMetrics.descriptionBottomInset - MobileSettingsMetrics.controlVerticalInset)
             .fixedSize(horizontal: false, vertical: true)
             #endif
         } else if sync.isEnabled {
@@ -232,7 +215,9 @@ private struct TrackerTwoWaySyncRows: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .lineLimit(nil)
+        #if os(tvOS)
         .padding(.vertical, 12)
+        #endif
         .fixedSize(horizontal: false, vertical: true)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("tracker-history.progress")

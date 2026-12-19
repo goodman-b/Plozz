@@ -10,7 +10,12 @@ ranks them with a shared policy.
   debounced input, per-section results, and `LoadState`-driven
   loading/empty/failure rendering.
 - `SearchSection` — mixed Top Results plus type filters for movies, shows,
-  episodes, cast and crew, and other supported video items. Requestable discovery titles retain
+  episodes, cast and crew, and other supported video items. Searching a studio
+  such as Pixar returns its credited movies directly in Top Results and Movies,
+  even when the studio name isn't in the title. Credits come from the viewer's
+  enabled libraries, not from discovery. Studio matches use the same per-account
+  result limit as movie-name searches.
+  Requestable discovery titles retain
   their own availability and detail route.
 - `SearchDeduplicator` — collapses items that appear on multiple servers
   / accounts (same title + year + content type → one card with merged
@@ -21,12 +26,22 @@ ranks them with a shared policy.
   lead partial title matches; equally strong movie or series matches win the tie.
   A trailing year also searches the
   title stem without discarding the literal query (such as *Blade Runner 2049*).
-  Playable items precede discovery-only items at equal match strength. Library
-  ties keep provider order. Seerr can use the popularity already returned with
+  For a single word like `Avatar`, library movies and shows matching the whole
+  title or the complete first word precede request-only namesakes. A partial
+  word or later mention gets no such preference. Multiword and year-specific
+  queries keep exact matches first. Library ties keep provider order.
+  Seerr can use the popularity already returned with
   a result to break a tie between two equally matching movies or two equally
   matching series. It cannot move a weaker match ahead of a stronger match,
   displace an unscored slot, or turn a trending title into a search hit.
   No LLM, extra popularity lookup, or personal play-count signal is involved.
+
+For display, `spiderman` matches *Spider-Man* as a whole title, *Spider-Man 2*
+as a leading phrase, and *Japanese Spiderman* as a later word. Searching the
+full show name still puts it first even when it's only available to request.
+Internal hyphens, slashes and middle dots between letters can be omitted.
+A single compact word can also match complete leading words (*Iron Man*, not
+*Iron Mankind*). These comparisons do not change voice actions or merge identity.
 
 Dictated Search shows results rather than starting playback. Separate foreground
 App Intents play an exact library title or its trailer, or add/remove a title
@@ -66,11 +81,16 @@ catalog query. Recheck the public SDK before claiming full Siri AI support.
   metadata. For a complete multiword name, playable results stay first. Seerr can
   append titles the person is known for, but requestable titles that only mention
   the name stay in the media filters rather than displacing the filmography or
-  portrait. **Cast & Crew** stays next to **Top Results** as other filters arrive.
-  Partial names and ordinary title searches retain normal title ranking. Shares
-  use stored credits without starting a scan. Search uses Seerr only when already
-  permitted and does not contact a separate online people directory.
-- Person results retain the first visible route. Confirmed person IDs (including
+  portrait. **Cast & Crew** sits next to **Top Results** for a full-name match.
+  Matching the final word of a multiword name (`Chalamet`, not `Chalam`)
+  puts playable credits before catalog credits and incidental title mentions.
+  An exact movie or series title still comes first. Given-name matches alone
+  retain normal title ranking. Shares use stored credits without starting a scan.
+  Search uses Seerr only when already permitted and does not contact a separate
+  online people directory.
+- A full-name search prefers the first matching library in account order, not
+  the fastest response. Refreshes retain the visible person's route when possible.
+  Confirmed person IDs (including
   Plex role aliases) join across responses. Without a shared person ID, an exact
   name plus two distinct, matching TMDb film or series credits can link sources.
   Credits from enabled libraries still count when their titles fall outside the
@@ -102,7 +122,11 @@ catalog query. Recheck the public SDK before claiming full Siri AI support.
   stays at the bottom of the poster.
 - Apple TV keeps the native search field and keyboard above Discover when the
   query is empty. Typing replaces the feed with results; clearing restores it
-  without replacing the search field. Result types use the native scope bar.
+  without replacing the search field. Result types share one horizontal row of
+  tags above the cards. The row scrolls with focus and fades overflow at its
+  leading edge, inside the results pane rather than behind the keyboard.
+  Entering the row from the keyboard or a result card lands on the active filter.
+  Left and Right then change filters; leaving the row keeps the selection.
   A short press of the Siri Remote's Siri button invokes tvOS in-app dictation
   where supported. Submitting a title opens this same Search page at Top
   Results and leaves video playback; canceling dictation does neither. tvOS
@@ -110,9 +134,6 @@ catalog query. Recheck the public SDK before claiming full Siri AI support.
   authorized profile and respects the available navigation destinations.
   Episode cards label the series and show the season/episode code and episode
   title, respecting spoiler settings.
-  The centered filters and their side rules replace the keyboard separator;
-  results do not repeat the filter or its heading. Down enters the filters
-  before the posters.
 - **Browsing belongs to empty Search.** Discover is on by default for eligible
   adult profiles regardless of Seerr configuration or old tab visibility. The
   opt-out lives in **Settings → Screens & Navigation → Search** and syncs with
@@ -125,9 +146,20 @@ catalog query. Recheck the public SDK before claiming full Siri AI support.
   top-trailing Search actions on mobile. Focusing the mobile field replaces
   the browse filter with Cancel; clearing text while editing does not restore
   the filter until editing ends. It does not reserve a separate row.
-- **Local results need not wait for the slowest server.** Device-only searches
-  skip the network debounce. The first nonempty account result can publish
-  while the other sources finish. Late requests cannot overwrite a new query.
+  When Jellyfin is among the active accounts, Trending can show its first four
+  verified cards before the rest of page one. Filters and badges use the same
+  ownership checks as the full page. **Not in your library** excludes matches
+  verified in the viewer's enabled libraries. It replaces **Available now**;
+  either choice can be combined with **Hide watched**. Leaving during that lookup does not advance
+  pagination. Returning to a mounted Search retains its loaded rails while
+  library matches refresh; ownership is not persisted as a shortcut.
+- **Publish one ranked list per search.** Libraries, studio credits and permitted
+  discovery run concurrently. Search stays loading until it can rank their
+  combined matches; a slow source can delay the first cards, but cannot reorder
+  them after they appear. On-device title and studio lookups skip the network
+  debounce. Season availability badges can update in place without moving cards.
+  A same-query refresh keeps the previous list unless access is revoked; stale
+  responses cannot replace a newer query.
 - **Provider-agnostic.** Search calls go through `MediaProvider`; nothing
   here imports a specific provider.
 - **Federated across active accounts.** Fans out over the active
@@ -142,8 +174,13 @@ catalog query. Recheck the public SDK before claiming full Siri AI support.
 
 ## Candidate retrieval
 
-Plex uses typed search hubs when supported, with bounded flat-feed and exact
-movie/show fallbacks for crowded responses. A restricted search excludes
+Plex uses typed search hubs when supported. Even a short page can contain
+episodes and incidental matches but omit the film. For terms of three or more
+characters with no whole movie/show title, or competing movie and series
+prefixes in the hubs, Search checks a bounded library title page. An exact
+title still wins; for equally strong leading titles on that page, films keep
+their Plex title order ahead of series. Crowded and legacy feeds retain
+separate movie/show lookup budgets. A restricted search excludes
 unattributed Plex hits. Jellyfin and Emby retain their ordinary single search
 for short pages; on a saturated page, type-scoped requests can recover films
 and series without dropping the selected library's `ParentId`. Silo keeps its
@@ -154,6 +191,22 @@ library and Seerr can make one additional lookup for `Time` if the literal title
 and requested edition are both missing. Only exact title or original-title
 matches with the requested year are added. Finding `Blade Runner 2049` on the
 first request therefore does not trigger a second search for `Blade Runner`.
+
+For a single compact word with no whole movie/show or person hit from an
+account, Search can recover an indexed spelling such as `iron man` even when
+the server returned weaker results. It checks up to three missing spaces and
+256 index records, skips ambiguous or disabled-library spellings, and retries
+only that account. The provider must return the whole title again; the index
+alone never produces a card. Search keeps the original hits and sends no
+library-derived term to discovery. Without an indexed spelling, a title absent
+from the provider's page can still be missed.
+
+Server-side search engines are optional candidate sources, not a requirement.
+The [Jellyfin Meilisearch plugin](https://github.com/arnesacnussem/jellyfin-plugin-meilisearch)
+runs on the server and requires a compatible Jellyfin version and Meilisearch
+instance. Plozz continues to use Jellyfin's authenticated item search, not a
+direct connection to that index. Plozz orders the combined library and discovery
+results regardless of which search engine an individual server uses.
 
 ### Misspellings
 
@@ -216,6 +269,10 @@ the first TMDB multi-search page for 24 fixed title/year queries, including an
 ordinary bare-title page for year-qualified queries. A separate 12-query
 challenge set covers incomplete, misspelled and original-language titles.
 Additional typo and no-match controls check recovery and unrelated suggestions.
+A separate 12-query compact-title set pins the intended movie or series ID.
+In the December 2026 replay, six of those titles were on the first public
+page. All six ranked in the top three after compact matching, up from three;
+the six absent titles remained absent without a private library index.
 This is TMDB data, not an authenticated Seerr library or an Apple TV storefront. Use only a developer
 credential intended for the official TMDB API; the collector takes no library
 or search-history input. Keep the generated JSON outside Git.
@@ -291,7 +348,10 @@ heading, Clear button, and rows travel with the field and fade in as Discover
 finishes fading out. If the field is already pinned, they appear without sliding.
 Reduce Motion shows the new layout immediately. Only opening a result records it:
 the last 20 title and person selections stay on this device, newest first, with
-namesakes kept distinct. History is private to the profile and shown only for
+namesakes kept distinct. When a requested movie or show appears in the library,
+opening it keeps one recent row with the playable destination. Previously saved
+duplicates also collapse on read when their catalog IDs agree.
+History is private to the profile and shown only for
 the matching server users and library/discovery permissions. Clear removes the
 profile's history and leaves the field focused. Cancel clears the query and dismisses the
 keyboard without resetting Discover's vertical position or its horizontal

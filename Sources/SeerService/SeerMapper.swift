@@ -25,6 +25,32 @@ enum SeerMapper {
         return URL(string: "\(tmdbImageBase)\(size)\(normalized)")
     }
 
+    static func episodeStillURL(path: String?) -> URL? {
+        guard let path, !path.isEmpty else { return nil }
+        guard let url = URL(string: path), !path.hasPrefix("//") else { return nil }
+        if url.scheme == nil { return imageURL(path: path, size: "w500") }
+        guard url.scheme == "https", let host = url.host,
+              ["image.tmdb.org", "artworks.thetvdb.com"].contains(host),
+              url.user == nil, url.password == nil, url.port == nil else { return nil }
+        return url
+    }
+
+    static func episodeIDNamespace(
+        for season: SeerSeasonDetails, requestedSeason: Int, seriesTMDbID: Int, seriesTVDbID: Int?
+    ) -> ProviderIDNamespace? {
+        guard season.episodes.allSatisfy({ $0.showId == nil || $0.showId == seriesTMDbID }) else { return nil }
+        // Seerr 3.5.2's TVDB adapter emits the series TVDB ID, an empty name
+        // and the episode count as seasonNumber, even when count == requestedSeason.
+        if season.name == "", let tvdbID = season.externalIds?.tvdbId, tvdbID > 0,
+           !season.episodes.isEmpty, season.seasonNumber == season.episodes.count {
+            guard seriesTVDbID == nil || seriesTVDbID == tvdbID,
+                  season.episodes.allSatisfy({ $0.showId == seriesTMDbID && $0.seasonNumber == requestedSeason })
+            else { return nil }
+            return .tvdb
+        }
+        return season.seasonNumber == requestedSeason ? .tmdb : nil
+    }
+
     /// The stable `MediaItem.id` for a Seerr title. TMDB movie and TV identifiers
     /// occupy separate namespaces, so kind must be included to keep discovery
     /// slides and their artwork/request state uniquely addressable.
@@ -115,6 +141,16 @@ enum SeerMapper {
         return Array(mapped.prefix(limit))
     }
 
+    private static func trailerVideoID(in details: SeerMediaDetails) -> String? {
+        var teaser: String?
+        for video in details.relatedVideos where video.site == "YouTube" {
+            guard let key = video.key, MediaItem.youTubeVideoID(fromURL: key) == key else { continue }
+            if video.type == "Trailer" { return key }
+            if video.type == "Teaser", teaser == nil { teaser = key }
+        }
+        return teaser
+    }
+
     /// Combines TMDB's complete numbered-season list with Seerr's tracked-season
     /// statuses. A numbered season absent from `mediaInfo.seasons` is untracked and
     /// therefore requestable (`unknown`). Specials (season 0) stay out of Plozz's
@@ -162,6 +198,9 @@ enum SeerMapper {
             guard let requestStatus = request.status,
                   let parentWorkflow = requestWorkflow(from: requestStatus)
             else { continue }
+            // Seerr ignores completed parent requests when checking for duplicates.
+            // A completed child of a still-open request remains reserved.
+            guard parentWorkflow != .completed else { continue }
             for season in request.seasons {
                 guard season.seasonNumber > 0 else { continue }
                 if titles[season.seasonNumber] == nil {
@@ -236,6 +275,7 @@ enum SeerMapper {
             downloadProgress: transfer.progress,
             hasDownloadActivity: transfer.hasActivity,
             seriesPosterURL: imageURL(path: details.posterPath, size: posterSize),
+            youTubeTrailerVideoID: trailerVideoID(in: details),
             seasons: seasons
         )
     }

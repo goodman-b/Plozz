@@ -28,6 +28,7 @@ import ProviderShare
 import SeerService
 import SimklService
 import WetrakrService
+import MDBListService
 import PublicMetaDBService
 import RatingsService
 import TraktService
@@ -44,6 +45,7 @@ final class PlozziOSAppModel {
     @ObservationIgnored private let detailCacheFactory = DetailSnapshotCacheFactory()
     @ObservationIgnored private var recentDetailArtwork: (scope: String, replay: ArtworkBitmapReplay)?
     let detailSchedules = PlozziOSDetailScheduleReplay()
+    let homeWidgets: PlozziOSHomeWidgetPublisher
 
     /// The cache for the active profile and its current servers. Switching profile
     /// or Plex Home user switches scope, so one household member never restores
@@ -265,6 +267,15 @@ final class PlozziOSAppModel {
         else { return }
         if notice.profilePINOnly { router.unlockProfile(account) }
         else { router.reauthenticationAccount = account }
+    }
+
+    var ratingDiscovery: RatingDiscovery {
+        RatingDiscovery(
+            scope: navigationLibrariesScopeKey,
+            accounts: isActiveProfileAuthorized && !isOfflineMode ? accountsProviders.homeAccounts : [],
+            disabledLibraries: settings.homeVisibility.visibility.disabledKeys,
+            online: isOfflineMode ? [] : RatingsServiceConfig.resolved().availableRatingSources
+        )
     }
 
     var navigationLibrariesScopeKey: String {
@@ -600,6 +611,7 @@ final class PlozziOSAppModel {
     let traktService: TraktService
     let simklService: SimklService
     let wetrakrService: WetrakrService
+    let mdbListService: MDBListService
     let publicMetaDBService: PublicMetaDBService
     let ratingsProvider: any ExternalRatingsProviding
     let anilistService: AniListService
@@ -679,9 +691,18 @@ final class PlozziOSAppModel {
             crossServerWatchSyncEnabled: { [unowned self] in
                 self.settings.playback.settings.syncWatchAcrossServers
             },
+            trackerOnlyWatchHistory: { [unowned self] in self.settings.playback.settings.trackerOnlyWatchHistory },
+            scopedHistoryOutbox: { [weak self] namespace in
+                guard let self, !isOfflineMode, allowsHomeContentAccess, accountsProviders.hasResolvedAccounts,
+                      profiles.activeNamespace == namespace else { return nil }
+                let scope = accountsProviders.watchMutationServerScope
+                guard accountsProviders.isCurrentWatchMutationServerScope(scope, isPlexIdentityResolved: plexHomeUsers.hasResolvedWatchMutationIdentity) else { return nil }
+                return (scope, watchReconciler)
+            },
             enqueueWatchMutation: { [unowned self] mutation in
                 self.applyWatchMutation(mutation, confirmsUserAction: true)
             },
+            trackerHistoryEdit: { [unowned self] in self.mdbListService.historyEdit(item: $0, watched: $1, at: $2) },
             universalWatchlistEnabled: { [unowned self] in
                 self.runtimeFeatureFlags.isEnabled(.universalWatchlist)
             },
@@ -782,6 +803,7 @@ final class PlozziOSAppModel {
     @ObservationIgnored var universalWatchlistDestinationIDs:
         Set<WatchlistDestinationID> = []
     @ObservationIgnored var universalWatchlistRefreshGeneration: UInt64 = 0
+    @ObservationIgnored var nativeWatchlistRefreshInFlight: WatchlistReconciler?
     @ObservationIgnored var universalWatchlistNativeViewLoaded = false
     @ObservationIgnored var universalWatchlistProfileID: String?
     @ObservationIgnored var universalWatchlistRetryScheduler:
@@ -834,8 +856,10 @@ final class PlozziOSAppModel {
         profileSetupCheckpoints: ProfileSetupCheckpointStore = .init(),
         seerService suppliedSeerService: SeerService? = nil,
         appLanguage: AppLanguageSettingsModel? = nil,
+        homeWidgetStore: HomeWidgetStore? = .shared,
         runtimeFeatureFlags: RuntimeFeatureFlags = .buildDefault
     ) {
+        self.homeWidgets = PlozziOSHomeWidgetPublisher(store: homeWidgetStore)
         self.profileSetupCheckpoints = profileSetupCheckpoints
         let offlineAvailable = runtimeFeatureFlags.isEnabled(.offlineMode) && OfflineMode.shared.isAvailable
         let offline = offlineAvailable && UserDefaults.standard.bool(forKey: OfflineMode.preferenceKey)
@@ -877,7 +901,8 @@ final class PlozziOSAppModel {
             )
         }
         let registry = ManagedProviderRegistry.make(
-            siloCredentials: accountStore as? any RotatingCredentialStoring, durableStore: durableLocalStateStore
+            siloCredentials: accountStore as? any RotatingCredentialStoring, durableStore: durableLocalStateStore,
+            cellularOnlyPath: offlineMode.cellularOnlyPath
         )
         mediaShareRuntime.registerProvider(
             into: registry,
@@ -950,6 +975,7 @@ final class PlozziOSAppModel {
         self.traktService = traktService
         self.simklService = simklService
         self.wetrakrService = wetrakrService
+        self.mdbListService = MDBListServiceFactory.make(namespace: trackerNamespace)
         self.publicMetaDBService = PublicMetaDBService(namespace: trackerNamespace)
         self.ratingsProvider = RatingsServiceFactory.make()
         self.anilistService = anilistService
@@ -1045,6 +1071,8 @@ final class PlozziOSAppModel {
                 self?.refreshForPlexIdentityChange()
             }
         )
+        accountsProviders.activePlaybackSettings = { [weak self] in self?.settings.playback }
+        accountsProviders.trackerLibraryIndex = identityIndex.identitySnapshotStore
         accountsProviders.tokenResolver = { [weak self] accountID in
             self?.plexHomeUsers.resolvedToken(for: accountID)
         }
@@ -1132,6 +1160,10 @@ final class PlozziOSAppModel {
         for tracker in historySyncReaders {
             accountsProviders.bindTrackerHistorySync(tracker, store: durableLocalStateStore)
         }
+        accountsProviders.bindTrackerWatchHistory(historySyncReaders) { [weak self] in
+            guard let self else { return false }
+            return trackersAreScopedToActiveProfile && allowsHomeContentAccess
+        }
         self.traktService.onConnectionAvailable = { [weak self] in
             Task { await self?.resumeUniversalWatchlistAuthentication() }
         }
@@ -1140,6 +1172,32 @@ final class PlozziOSAppModel {
                 guard let self, let destination = self.wetrakrService.watchlistDestination else { return }
                 await self.trackerWatchlistConnectionChanged(destination: destination)
             }
+        }
+        self.mdbListService.trackingViewerScope = { [weak self] in self?.accountsProviders.watchMutationServerScope }
+        self.mdbListService.permitsTracking = { [weak self] in
+            guard let self else { return false }
+            return self.trackersAreScopedToActiveProfile && self.allowsHomeContentAccess
+                && !self.profiles.activeProfile.isKids && self.profiles.activeNamespace == self.mdbListService.namespace
+        }
+        self.mdbListService.onConnectionChanged = { [weak self] in
+            Task { await self?.trackerWatchlistRegistrationChanged() }
+        }
+        self.mdbListService.makeHistoryExport = { [weak self] in
+            guard let self, let store = self.durableLocalStateStore else { throw TrackerHistorySyncError.unavailable }
+            let source = self.accountsProviders.makeTrackerHistoryExportSource(
+                reconciler: self.watchReconciler,
+                isPlexIdentityResolved: { [weak self] in self?.plexHomeUsers.hasResolvedWatchMutationIdentity(forAccountID: $0) ?? false },
+                isAuthorized: { [weak self] in
+                    guard let self else { return false }
+                    return !self.isOfflineMode && self.mdbListService.permitsTracking()
+                }
+            )
+            return try self.mdbListService.makeHistoryExportSession(source: source, store: store)
+        }
+        self.mdbListService.resolveTrackingEpisode = { [weak self] series, season, episode in
+            try await self?.publicMetaDBService.resolveEpisodeIdentity?(
+                .init(tmdbID: series, mediaType: .tv, season: season, episode: episode)
+            )
         }
         self.publicMetaDBService.resolveEpisodeIdentity = { [weak self] content in
             guard let self else { throw CancellationError() }
@@ -1383,7 +1441,13 @@ final class PlozziOSAppModel {
             applicationIsActive = transition.isActive
             refreshTrackerHistoryAdmission()
             if !transition.isActive { portableCredentialPublisher.cancelPendingPublication() }
-            if transition.isActive { retryWatchOutboxIfAllowed() }
+            if transition.isActive {
+                retryWatchOutboxIfAllowed()
+                Task {
+                    guard applicationIsActive, allowsHomeContentAccess, !isChangingOfflineMode else { return }
+                    await refreshWatchlistOnRevisit()
+                }
+            }
         }
     }
 
@@ -2228,6 +2292,7 @@ final class PlozziOSAppModel {
     func refreshActiveProfileSettings() {
         settings = PlozziOSSettingsModel(
             namespace: profiles.activeNamespace,
+            retainingLocalSettingsFrom: settings,
             allowsDiscovery: { [profiles] in !profiles.activeProfile.isKids },
             isSeerrConfigured: { [seerService] in seerService.isConfigured }
         )
@@ -2333,7 +2398,7 @@ final class PlozziOSAppModel {
         }
         trackerProfileGeneration &+= 1
         let generation = trackerProfileGeneration
-        trackerScopedNamespace = nil
+        if !trackersAreScopedToActiveProfile { trackerScopedNamespace = nil }
         guard generation == trackerProfileGeneration else { return }
         publicMetaDBService.selectProfile(namespace: namespace)
         await traktService.setActiveProfile(namespace: namespace)
@@ -2341,6 +2406,8 @@ final class PlozziOSAppModel {
         await simklService.setActiveProfile(namespace: namespace)
         guard generation == trackerProfileGeneration else { return }
         await wetrakrService.setActiveProfile(namespace: namespace)
+        guard generation == trackerProfileGeneration else { return }
+        await mdbListService.setActiveProfile(namespace: namespace)
         guard generation == trackerProfileGeneration else { return }
         await publicMetaDBService.refreshStatus()
         guard generation == trackerProfileGeneration else { return }
@@ -2366,8 +2433,8 @@ final class PlozziOSAppModel {
         confirmsUserAction: Bool = false
     ) {
         let confirmation = confirmsUserAction && mutation.played != nil ? makeLibraryActionFeedback() : nil
-        let mutation = mutation.bindingServerScope(accountsProviders.watchMutationServerScope)
         let reconciler = watchReconciler
+        let mutation = reconciler.preparingSourceDelivery(mutation.bindingServerScope(accountsProviders.watchMutationServerScope))
         let capturedDownloads = downloads
         Task {
             await reconciler.enqueue(mutation) {
@@ -2378,6 +2445,14 @@ final class PlozziOSAppModel {
             }
             await reconciler.drain()
         }
+    }
+
+    func makeMDBListHistoryImport() -> TrackerHistoryImportSession {
+        makeTrackerHistoryImport(mdbListService)
+    }
+
+    func makeMDBListHistoryTransfer() -> TrackerHistoryImportSession {
+        makeTrackerHistoryImport(mdbListService, purpose: .transfer)
     }
 
     func makeWetrakrHistoryImport() -> TrackerHistoryImportSession {
@@ -2404,9 +2479,11 @@ final class PlozziOSAppModel {
         makeTrackerHistoryImport(malService)
     }
 
-    private func makeTrackerHistoryImport(_ tracker: any TrackerHistoryReading) -> TrackerHistoryImportSession {
+    private func makeTrackerHistoryImport(
+        _ tracker: any TrackerHistoryReading, purpose: TrackerHistoryImportSession.Purpose = .enrollment
+    ) -> TrackerHistoryImportSession {
         return accountsProviders.makeTrackerHistoryImportSession(
-            tracker: tracker, reconciler: watchReconciler, syncStore: durableLocalStateStore,
+            tracker: tracker, purpose: purpose, reconciler: watchReconciler, syncStore: durableLocalStateStore,
             index: { [identityIndex] in identityIndex.identitySnapshotStore.current },
             isPlexIdentityResolved: { [weak self] in self?.plexHomeUsers.hasResolvedWatchMutationIdentity(forAccountID: $0) ?? false },
             isAuthorized: { [weak self] in
@@ -2445,7 +2522,7 @@ final class PlozziOSAppModel {
     }
 
     private var historySyncReaders: [any TrackerHistorySyncReading] {
-        [publicMetaDBService, traktService, wetrakrService, simklService, anilistService, malService]
+        [publicMetaDBService, traktService, wetrakrService, mdbListService, simklService, anilistService, malService]
     }
 
     /// Kept by the presentation across teardown/episode handoff, never rebuilt
@@ -2461,6 +2538,7 @@ final class PlozziOSAppModel {
         let downloads: PlozziOSDownloadsModel
         let scrobbler: PlozziOSTrackerScrobbler
         let trackerConnectionID: String?
+        let mdbListAdmission: String?
     }
 
     func makePlaybackSession() -> PlaybackSession {
@@ -2479,10 +2557,12 @@ final class PlozziOSAppModel {
                 simkl: SimklServiceFactory.make(namespace: namespace).scrobbler,
                 wetrakr: wetrakrService.playbackScrobbler(),
                 anilist: AniListServiceFactory.make(namespace: namespace).scrobbler,
-                mal: MALServiceFactory.make(namespace: namespace).scrobbler
+                mal: MALServiceFactory.make(namespace: namespace).scrobbler,
+                mdbList: mdbListService.playbackScrobbler()
             ),
             trackerConnectionID: publicMetaDBService.profileNamespace == namespace
-                ? publicMetaDBService.playbackConnectionID : nil
+                ? publicMetaDBService.playbackConnectionID : nil,
+            mdbListAdmission: mdbListService.historyActivationID
         )
     }
 
@@ -2509,9 +2589,16 @@ final class PlozziOSAppModel {
               )?.bindingServerScope(accountsProviders.watchMutationServerScope) else { return }
         mutation.id = result.id
         mutation.capturedAt = result.reportedAt
+        if mutation.played == true {
+            mutation.trackerEdit = mdbListService.historyEdit(item: result.item, watched: true, at: result.reportedAt)
+        }
         let identity = externalPlaybackContext().identity
         guard try await result.enqueue(mutation, using: watchReconciler),
               externalPlaybackContext().identity == identity else { return }
+        guard !result.trackerOnlyWatchHistory, !settings.playback.settings.trackerOnlyWatchHistory else { return }
+        if let viewer = mutation.serverScope?.accounts.first(where: { $0.accountID == result.item.sourceAccountID }) {
+            ContinueWatchingOrigin.record(result.item, viewer: viewer, namespace: profiles.activeNamespace, now: result.reportedAt)
+        }
         await downloads.applyWatchMutation(mutation)
         publishPlaybackMutation(mutation, item: result.item, watchedPercent: result.watchedPercent)
     }
@@ -2523,12 +2610,11 @@ final class PlozziOSAppModel {
     }
 
     func reportTrackerPlayback(_ sample: TrackerPlaybackSample, session: PlaybackSession) {
-        guard let connectionID = session.trackerConnectionID else { return }
+        guard session.trackerConnectionID != nil || session.mdbListAdmission != nil else { return }
         Task {
-            if await session.reconciler.enqueueTrackerPlayback(TrackerPlaybackDelivery(
-                sample: sample, trackerID: "publicmetadb",
-                connectionID: connectionID, serverScope: session.serverScope
-            )) { await session.reconciler.drain() }
+            await session.reconciler.reportPlaybackSample(sample, serverScope: session.serverScope,
+                                                           publicMetaDB: session.trackerConnectionID,
+                                                           mdbList: session.mdbListAdmission)
         }
     }
 
@@ -2545,6 +2631,10 @@ final class PlozziOSAppModel {
             return
         }
         let reconciler = session.reconciler
+        if isCurrentPlaybackSession(session), !settings.playback.settings.trackerOnlyWatchHistory,
+           let viewer = session.serverScope.accounts.first(where: { $0.accountID == accountID }) {
+            ContinueWatchingOrigin.record(item.taggingSource(accountID), viewer: viewer, namespace: session.namespace)
+        }
         Task {
             await reconciler.beginLiveSession(
                 accountID: accountID,
@@ -2572,9 +2662,10 @@ final class PlozziOSAppModel {
         }
         let reconciler = session.reconciler
         let capturedDownloads = session.downloads
+        let admitted = reconciler.preparingSourceDelivery(mutation)
         Task {
-            await reconciler.enqueue(mutation) {
-                Task { await capturedDownloads.applyWatchMutation(mutation) }
+            await reconciler.enqueue(admitted) {
+                Task { await capturedDownloads.applyWatchMutation(admitted) }
             }
             await reconciler.drain()
         }
@@ -2610,12 +2701,13 @@ final class PlozziOSAppModel {
         }
         let reconciler = session.reconciler
         let capturedDownloads = session.downloads
+        let admitted = mutation.map { reconciler.preparingSourceDelivery($0) }
         Task {
             await reconciler.finishLiveSession(
-                accountID: accountID, itemID: item.id, mutation: mutation, serverScope: session.serverScope
+                accountID: accountID, itemID: item.id, mutation: admitted, serverScope: session.serverScope
             ) {
-                if let mutation {
-                    Task { await capturedDownloads.applyWatchMutation(mutation) }
+                if let admitted {
+                    Task { await capturedDownloads.applyWatchMutation(admitted) }
                 }
             }
         }
@@ -2646,8 +2738,9 @@ final class PlozziOSAppModel {
                 && LibraryChannelHistorySettings.shared(namespace: namespace).authorizationID == authorizationID
                 && owner.accountsProviders.resolvedActiveAccounts.contains { $0.account.id == accountID }
         }
-        publishPlaybackMutation(mutation, item: item, watchedPercent: 100)
-        applyWatchMutation(mutation)
+        let admitted = watchReconciler.preparingSourceDelivery(mutation)
+        publishPlaybackMutation(admitted, item: item, watchedPercent: 100)
+        applyWatchMutation(admitted)
     }
 
     private func publishPlaybackMutation(
@@ -2655,7 +2748,7 @@ final class PlozziOSAppModel {
         item: MediaItem,
         watchedPercent: Double
     ) {
-        guard let mutation else { return }
+        guard let mutation, !mutation.targets.isEmpty, !settings.playback.settings.trackerOnlyWatchHistory else { return }
         let targets = mutation.effectiveOptimisticTargets
         guard !targets.isEmpty else { return }
         var itemIDs = Set(targets.map(\.itemID))
@@ -2796,9 +2889,14 @@ final class PlozziOSAppModel {
                     idempotencyKey: key, expectedAccountIdentity: identity
                 )
             },
-            applyTrackerPlayback: { [publicMetaDBService] delivery in
-                try await publicMetaDBService.reportPlayback(delivery)
+            applyTrackerPlayback: { [publicMetaDBService, mdbListService] delivery in
+                switch delivery.trackerID {
+                case "publicmetadb": try await publicMetaDBService.reportPlayback(delivery)
+                case "mdblist": try await mdbListService.reportPlayback(delivery)
+                default: throw TrackerPlaybackDeliveryError.unsupportedIdentity
+                }
             },
+            applyTrackerEdit: { [mdbListService] in try await mdbListService.applyHistoryEdit($0) },
             allAccountIDs: { [weak self] in
                 await MainActor.run {
                     guard let self, self.profiles.activeProfileID == profileID else { return [] }
@@ -2838,11 +2936,13 @@ final class PlozziOSAppModel {
         return WatchStateReconciler(
             store: store,
             applier: applier,
+            permitsSourceHistory: { [store = PlaybackSettingsStore(namespace: namespace)] in
+                !store.load().trackerOnlyWatchHistory
+            },
             onPersistenceFailure: {
                 PlozzLog.app.error("iOS durable watch outbox write failed")
             },
             onServerStateApplied: { [weak self] mutation in
-                guard let refresh = MediaItemMutation(confirmedWatchMutation: mutation) else { return }
                 Task { @MainActor in
                     guard let self, self.profiles.activeProfileID == profileID else { return }
                     if let scope = mutation.serverScope {
@@ -2852,7 +2952,13 @@ final class PlozziOSAppModel {
                             )
                         } catch { return }
                     }
-                    refresh.post()
+                    mutation.postConfirmedWatchRefresh()
+                }
+            },
+            onTrackerHistoryChanged: { [weak self] in
+                Task { @MainActor in
+                    guard let self, self.profiles.activeProfileID == profileID else { return }
+                    self.accountsProviders.trackerWatchHistory.requestRefresh()
                 }
             },
             automaticRetryAllowed: { [weak self] in
@@ -2891,9 +2997,10 @@ final class PlozziOSAppModel {
         do {
             let model = PlozziOSDownloadsModel(
                 profileID: namespace,
-                registry: DownloadedMediaRegistry(store: try DurableDownloadedMediaStore(
-                    store: durableStore, profileID: namespace
-                )),
+                registry: DownloadedMediaRegistry(
+                    store: try DurableDownloadedMediaStore(store: durableStore, profileID: namespace),
+                    permitsSourceHistory: { !playbackStore.load().trackerOnlyWatchHistory }
+                ),
                 storage: PlatformDownloadStorageLocator(subdirectory: "PlozzDownloads/\(namespace)"),
                 networkFileResolver: mediaShareRuntime.networkFileResolver,
                 providerKind: { accountID in
@@ -2904,6 +3011,7 @@ final class PlozziOSAppModel {
                 sourceUserID: { accountID in
                     accountsProviders.downloadUserID(for: accountID, profileID: namespace)
                 },
+                trackerWatchHistory: { accountsProviders.trackerWatchHistory(forProfileID: namespace) },
                 preferredAudioLanguages: { item in
                     let playbackSettings = playbackStore.load()
                     let policy = audioPolicyStore.resolvedPolicy(
@@ -3436,11 +3544,7 @@ final class PlozziOSAppModel {
                         guideAccountIDs.append(account.id)
                     }
                 }
-                if account.server.provider == .plex {
-                    if try isConnectingFirstProfileSource || accountsProviders.needsPlexConnectionDecision(for: account.id) {
-                        addedAccounts.append(account)
-                    }
-                } else {
+                if !addedAccounts.contains(where: { $0.id == account.id }) {
                     addedAccounts.append(account)
                 }
             }
@@ -3487,7 +3591,9 @@ final class PlozziOSAppModel {
     }
 
     @discardableResult
-    func selectPlexUserDuringOnboarding(_ user: PlexHomeUser, addAllProfiles: Bool) -> Bool {
+    func selectPlexUserDuringOnboarding(
+        _ user: PlexHomeUser, addAllProfiles: Bool, profileChoices: [String: String] = [:]
+    ) -> Bool {
         let setupOwner = profileSetupOwnsSourcePresentation ? profileOnboardingID : nil
         guard let pending = plexHomeUsers.pendingPlexUserSelection else { return false }
         if isConnectingFirstProfileSource, let setupOwner {
@@ -3496,7 +3602,7 @@ final class PlozziOSAppModel {
                   Set(plexHomeUsers.stagedSetupAccounts(matching: refs, for: setupOwner).map(\.id)) == Set(pending.applyToAccountIDs)
             else { return false }
         }
-        guard plexHomeUsers.selectOnboardingUser(user, addAllProfiles: addAllProfiles),
+        guard plexHomeUsers.selectOnboardingUser(user, addAllProfiles: addAllProfiles, profileChoices: profileChoices),
               let profileID = plexHomeUsers.importedOnboardingProfileID(for: user) else { return false }
         selectProfileForPlexOnboarding(profileID) { [weak self] in
             guard let self, plexHomeUsers.pendingPlexUserSelection?.id == pending.id,
@@ -3507,8 +3613,8 @@ final class PlozziOSAppModel {
         return true
     }
 
-    func importPlexHomeProfilesDuringOnboarding() -> PlexHomeProfileImportResult {
-        plexHomeUsers.importOnboardingProfiles()
+    func importPlexHomeProfilesDuringOnboarding(profileChoices: [String: String] = [:]) -> PlexHomeProfileImportResult {
+        plexHomeUsers.importOnboardingProfiles(profileChoices: profileChoices)
     }
 
     private func finishPlexUserOnboarding(_ pending: PlexHomeUsersModel.PendingPlexUserSelection) {
@@ -3626,7 +3732,9 @@ final class PlozziOSAppModel {
             )
             return
         }
-        let request = plexHomeUsers.beginOnboarding(accountIDs: plexAccounts.map(\.id), forNewProfile: isConnectingFirstProfileSource)
+        let intent: PlexHomeUsersModel.OnboardingIntent = isConnectingFirstProfileSource ? .profileSetup
+            : isManagedServerPresentationActive ? .addSource : .restoreConnections
+        let request = plexHomeUsers.beginOnboarding(accountIDs: plexAccounts.map(\.id), intent: intent)
         Task {
             do {
                 let route = try await plexHomeUsers.prepareOnboarding(

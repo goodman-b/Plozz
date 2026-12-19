@@ -1,6 +1,7 @@
 #if os(tvOS)
 import SwiftUI
 import CoreModels
+import OpenSubtitlesService
 import CoreUI
 import FeatureProfiles
 import TraktService
@@ -79,6 +80,7 @@ public struct SettingsView: View {
     private let makeTraktHistoryImport: (@MainActor () -> TrackerHistoryImportSession)?
     private let makeSimklHistoryImport: (@MainActor () -> TrackerHistoryImportSession)?
     private let makeWetrakrHistoryImport: (@MainActor () -> TrackerHistoryImportSession)?
+    private let mdbListHistory: MDBListHistoryActions?
     private let makeAniListHistoryImport: (@MainActor () -> TrackerHistoryImportSession)?
     private let makeMALHistoryImport: (@MainActor () -> TrackerHistoryImportSession)?
     private let seer: SeerService
@@ -196,6 +198,7 @@ public struct SettingsView: View {
         makeTraktHistoryImport: (@MainActor () -> TrackerHistoryImportSession)? = nil,
         makeSimklHistoryImport: (@MainActor () -> TrackerHistoryImportSession)? = nil,
         makeWetrakrHistoryImport: (@MainActor () -> TrackerHistoryImportSession)? = nil,
+        mdbListHistory: MDBListHistoryActions? = nil,
         makeAniListHistoryImport: (@MainActor () -> TrackerHistoryImportSession)? = nil,
         makeMALHistoryImport: (@MainActor () -> TrackerHistoryImportSession)? = nil,
         seer: SeerService,
@@ -273,6 +276,7 @@ public struct SettingsView: View {
         self.makeTraktHistoryImport = makeTraktHistoryImport
         self.makeSimklHistoryImport = makeSimklHistoryImport
         self.makeWetrakrHistoryImport = makeWetrakrHistoryImport
+        self.mdbListHistory = mdbListHistory
         self.makeAniListHistoryImport = makeAniListHistoryImport
         self.makeMALHistoryImport = makeMALHistoryImport
         self.seer = seer
@@ -328,14 +332,12 @@ public struct SettingsView: View {
         self.navigation = navigation
     }
 
-    /// Whether the active profile includes at least one server that can download
-    /// subtitles (Jellyfin, Emby or Plex). A media-share account can't — it only
-    /// surfaces sidecar files already on the share — so download-only settings are
-    /// hidden for a share-only profile.
+    /// Direct service search also works on shares without a server subtitle catalog.
     private var activeProfileCanDownloadSubtitles: Bool {
         accounts.contains { account in
             isAccountIncludedInActiveProfile(account.id)
-                && (account.server.provider.usesMediaBrowserAPI || account.server.provider == .plex)
+                && (account.server.provider.usesMediaBrowserAPI || [.plex, .silo].contains(account.server.provider)
+                    || (OpenSubtitlesClient.configured != nil && [.mediaShare, .iptv].contains(account.server.provider)))
         }
     }
 
@@ -397,7 +399,13 @@ public struct SettingsView: View {
         }
         .padding(.horizontal, PlozzTheme.Metrics.screenPadding)
         .environment(themeMusic)
+        .environment(playback)
+        .environment(\.cinemaPreviewSupport, cinemaPreviewSupport)
         .task { await reloadLibraries() }
+        .task(id: seer.connectionRevision) {
+            guard !activeProfile.isKids else { return }
+            await seer.prepareRequestSettings()
+        }
         .onAppear { MainThreadStallProbe.context = "settings" }
         .onChange(of: activeProfile.id) { _, _ in
             unlockedProfileID = nil
@@ -419,8 +427,19 @@ public struct SettingsView: View {
         }
     }
 
+    private var cinemaPreviewSupport: CinemaPreviewSettingsSupport? {
+        CinemaPreviewSettingsSupport(
+            isKids: activeProfile.isKids,
+            accounts: accounts.filter { isAccountIncludedInActiveProfile($0.id) },
+            libraries: librariesStore.state, disabledLibraryKeys: homeVisibility.visibility.disabledKeys
+        )
+    }
+
     private var settingsRoot: some View {
-        SettingsSearchTelevisionView(isKids: activeProfile.isKids, wetrakrConfigured: wetrakr.isConfigured) {
+        SettingsSearchTelevisionView(
+            isKids: activeProfile.isKids, wetrakrConfigured: wetrakr.isConfigured,
+            supportsCinemaPreviews: cinemaPreviewSupport != nil
+        ) {
             VStack(alignment: .leading, spacing: 28) {
                 // The active profile's own container comes FIRST. Almost
                 // everything anyone opens Settings to change is in here —
@@ -933,8 +952,7 @@ public struct SettingsView: View {
         case .allScreens: authorizedDestination(for: .allScreens)
         case .navigation: authorizedDestination(for: .navigationLayout)
         case .searchScreen: authorizedDestination(for: .searchScreen)
-        case .heroTrailers:
-            TrailersAndMusicSettingsView(background: heroBackground, themeMusic: themeMusic)
+        case .heroTrailers: authorizedDestination(for: .trailersAndMusic)
         case .home, .hero, .heroContent, .heroRatings, .heroDiscovery,
              .heroLibraries, .heroCollections, .homeRows, .homeRowStyle, .homeFiltering, .homeLabels, .continueWatching:
             HomeRowsSettingsView(
@@ -952,7 +970,7 @@ public struct SettingsView: View {
                 searchPage: page
             )
         case .language: authorizedDestination(for: .language)
-        case .trackers, .publicMetaDB, .trakt, .simkl, .wetrakr, .anilist, .myanimelist, .lastfm:
+        case .trackers, .publicMetaDB, .trakt, .simkl, .wetrakr, .mdbList, .anilist, .myanimelist, .lastfm:
             authorizedDestination(for: .integrations)
         case .topShelf: authorizedDestination(for: .topShelf)
         case .profiles: authorizedDestination(for: .profile)
@@ -1100,6 +1118,10 @@ public struct SettingsView: View {
                 themeMusic: themeMusic,
                 heroBackground: heroBackground
             )
+        case .trailersAndMusic:
+            TrailersAndMusicSettingsView(
+                background: heroBackground, themeMusic: themeMusic, backIdentifier: "settings-category-back"
+            )
         case .playback, .subtitles:
             PlaybackDetailView(
                 playback: playback,
@@ -1108,6 +1130,7 @@ public struct SettingsView: View {
                 subtitlePolicy: subtitlePolicy,
                 audioPolicy: audioPolicy,
                 canDownloadSubtitles: activeProfileCanDownloadSubtitles,
+                subtitleProfileID: activeProfile.id,
                 section: route == .subtitles ? .subtitles : .playback
             )
         case .subtitleStyle(let liveTV):
@@ -1134,6 +1157,7 @@ public struct SettingsView: View {
                 makePublicMetaDBHistoryImport: makePublicMetaDBHistoryImport,
                 makeTraktHistoryImport: makeTraktHistoryImport, makeSimklHistoryImport: makeSimklHistoryImport,
                 makeWetrakrHistoryImport: makeWetrakrHistoryImport,
+                mdbListHistory: mdbListHistory,
                 makeAniListHistoryImport: makeAniListHistoryImport,
                 makeMALHistoryImport: makeMALHistoryImport,
                 anilist: anilist, mal: mal, lastfm: lastfm, playback: playback, serverCount: activeProfileServerCount
@@ -1475,9 +1499,11 @@ private extension ProfileSettingsCategory {
         switch self {
         case .playback: .playback
         case .subtitles: .subtitles
+        case .trailersAndMusic: .trailersAndMusic
         case .liveTV: .liveTV
         case .libraries: .myLibraries
         case .appearance: .appearance
+        case .customizeHome: .customizeHome
         case .screensNavigation: .screensNavigation
         case .trackers: .integrations
         case .seerr: .seerr

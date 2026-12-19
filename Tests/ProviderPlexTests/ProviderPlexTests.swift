@@ -447,6 +447,38 @@ final class PlexConnectionResolverTests: XCTestCase {
         XCTAssertLessThan(elapsed, 1.0, "Resolution must not wait on the slow/dead probes")
     }
 
+    func testCellularSkipsStaleLANSeedAndBridgeUntilRemoteFails() async {
+        let home = url("https://192-168-1-42.test.plex.direct:32400")
+        let bridge = url("https://172.18.0.1:32400")
+        let remote = url("https://203-0-113-42.test.plex.direct:32400")
+        let probe = MutableProbe(reachable: [remote.host!])
+        let resolver = PlexConnectionResolver(
+            candidates: [home, bridge, remote], deviceProfile: profile, token: "fixture",
+            probe: probe, cellularOnlyPath: { true }, reachableSeed: home
+        )
+        let result = await resolver.resolved()
+        XCTAssertEqual(result, remote)
+        XCTAssertEqual(probe.probeCount, 1)
+
+        probe.setReachable([home.host!])
+        resolver.reportFailure(remote)
+        let fallback = await resolver.resolved()
+        XCTAssertEqual(fallback, home)
+    }
+
+    func testLANStillWinsOverPreviouslyReachableRemoteOnDefaultPath() async {
+        let home = url("https://192.168.1.42:32400")
+        let remote = url("https://203.0.113.42:32400")
+        let probe = MutableProbe(reachable: [home.host!, remote.host!])
+        let resolver = PlexConnectionResolver(
+            candidates: [remote, home], deviceProfile: profile, token: "fixture",
+            probe: probe, reachableSeed: remote
+        )
+        let result = await resolver.resolved()
+        XCTAssertEqual(result, home)
+        XCTAssertEqual(probe.probeCount, 1)
+    }
+
     func testPrivateLANProbedAndPreferredOverDockerBridge() async {
         // Both reachable; the resolver must prefer the 192.168 LAN address over
         // the 172.x Docker-bridge candidate listed first.
@@ -877,7 +909,7 @@ final class PlexProviderMappingTests: XCTestCase {
         XCTAssertFalse(stub.sentPaths.contains { $0.hasSuffix("/library/all") })
     }
 
-    func testBriefOnDeckEpisodeNeedsCompletedSeriesHistory() async throws {
+    func testServerHistoryKeepsBriefEpisodeRegardlessOfCompletedSeriesHistory() async throws {
         for watched in [0, 1] {
             let stub = StubHTTPClient()
             stub.stub(pathSuffix: "/hubs/continueWatching/items", json: """
@@ -889,10 +921,16 @@ final class PlexProviderMappingTests: XCTestCase {
             """)
             let provider = PlexProvider(session: makeSession(), http: stub)
             let items = try await provider.homeContinueWatching(limit: 10, inLibraries: nil, separateNextUp: false)
-            XCTAssertEqual(items.map(\.id), watched == 0 ? [] : ["ep"])
-            XCTAssertNil(items.first?.resumePosition)
+            let native = try await provider.serverHomeItems(
+                section: .init(id: "plex:continueWatching", kind: .continueWatching), limit: 10, excludingLibraryIDs: []
+            )
             let history = try await provider.continueWatching(limit: 10)
-            XCTAssertEqual(history.first?.resumePosition, 2)
+            for result in [items, native, history] {
+                let curated = ContinueWatchingPolicy.default.curated(result)
+                XCTAssertEqual(curated.map(\.id), ["ep"])
+                XCTAssertEqual(curated.first?.resumePosition, 2)
+                XCTAssertEqual(curated.first?.playedPercentage ?? 0, 2.0 / 1800, accuracy: 0.00001)
+            }
         }
     }
 
@@ -2014,6 +2052,60 @@ final class PlexProviderMappingTests: XCTestCase {
         XCTAssertEqual(reserveQuery.first { $0.name == "title" }?.value, "Time")
     }
 
+    func testSparseSearchRecoversFranchiseMoviesBeforeTheSeriesAndEpisodes() async throws {
+        let stub = StubHTTPClient()
+        stub.stub(pathSuffix: "/hubs/search", json: """
+        {"MediaContainer":{"Hub":[
+          {"type":"show","Metadata":[{"ratingKey":"series","type":"show","title":"Dune : Prophecy","librarySectionID":2}]},
+          {"type":"episode","Metadata":[{"ratingKey":"episode","type":"episode","title":"La main","librarySectionID":2}]},
+          {"type":"movie","Metadata":[{"ratingKey":"other","type":"movie","title":"Avatar","librarySectionID":1}]}
+        ]}}
+        """)
+        stub.stub(pathSuffix: "/library/all", json: """
+        {"MediaContainer":{"Metadata":[
+          {"ratingKey":"series","type":"show","title":"Dune : Prophecy","librarySectionID":2},
+          {"ratingKey":"sequel","type":"movie","title":"Dune : Deuxième partie","librarySectionID":1},
+          {"ratingKey":"film","type":"movie","title":"Dune","librarySectionID":1},
+          {"ratingKey":"hidden","type":"movie","title":"Dune","librarySectionID":9},
+          {"ratingKey":"unknown","type":"movie","title":"Dune"},
+          {"ratingKey":"substring","type":"movie","title":"Dunedin","librarySectionID":1},
+          {"ratingKey":"wrong","type":"episode","title":"Dune","librarySectionID":2}
+        ]}}
+        """)
+        let provider = PlexProvider(session: makeSession(), http: stub)
+        let page = try await provider.searchIncludingCredits(query: "dune", limit: 40, excludingLibraries: ["9"])
+        XCTAssertEqual(page.items.prefix(3).map(\.id), ["film", "sequel", "series"])
+        XCTAssertEqual(Set(page.items.map(\.id)), ["film", "sequel", "series", "episode", "other"])
+        XCTAssertEqual(stub.sentPaths, ["/hubs/search", "/library/all"])
+        let query = try XCTUnwrap(stub.queryItems(forPathSuffix: "/library/all"))
+        XCTAssertEqual(query.first { $0.name == "type" }?.value, "1,2")
+        XCTAssertEqual(query.first { $0.name == "title" }?.value, "dune")
+    }
+
+    func testSearchUsesLibraryTitleOrderWithoutReplacingRicherHubRecords() async throws {
+        let stub = StubHTTPClient()
+        stub.stub(pathSuffix: "/hubs/search", json: """
+        {"MediaContainer":{"Hub":[
+          {"type":"show","Metadata":[{"ratingKey":"3","type":"show","title":"Dune: Prophecy"}]},
+          {"type":"movie","Metadata":[
+            {"ratingKey":"2","type":"movie","title":"Dune: Part Two"},
+            {"ratingKey":"1","type":"movie","title":"Dune: Part One","Guid":[{"id":"imdb://tt1160419"}]}
+          ]}
+        ]}}
+        """)
+        stub.stub(pathSuffix: "/library/all", json: """
+        {"MediaContainer":{"Metadata":[
+          {"ratingKey":"1","type":"movie","title":"Dune: Part One"},
+          {"ratingKey":"2","type":"movie","title":"Dune: Part Two"},
+          {"ratingKey":"3","type":"show","title":"Dune: Prophecy"}
+        ]}}
+        """)
+        let provider = PlexProvider(session: makeSession(), http: stub)
+        let hits = try await provider.search(query: "dune", limit: 3)
+        XCTAssertEqual(hits.map(\.id), ["1", "2", "3"])
+        XCTAssertEqual(hits.first?.providerIDs["Imdb"], "tt1160419")
+    }
+
     func testPersonHubUsesRoleSpecificCreditsAndRejectsHiddenAndUnattributedTitles() async throws {
         let stub = StubHTTPClient()
         stub.stub(pathSuffix: "/hubs/search", json: """
@@ -2075,6 +2167,24 @@ final class PlexProviderMappingTests: XCTestCase {
             XCTAssertTrue(stub.sentPaths.contains("/search"))
             XCTAssertFalse(stub.sentPaths.contains("/library/all"))
         }
+    }
+
+    func testTrackerSeriesRosterUsesPagedShowLeavesNotSectionHistory() async throws {
+        let stub = StubHTTPClient()
+        stub.stub(pathSuffix: "/library/metadata/9/allLeaves", json: """
+        {"MediaContainer":{"size":1,"totalSize":301,"offset":300,"Metadata":[
+          {"ratingKey":"305","type":"episode","title":"A","index":5,"parentIndex":3,"grandparentRatingKey":"9"}
+        ]}}
+        """)
+        let provider = PlexProvider(session: makeSession(), http: stub)
+        let page = try await provider.trackerEpisodes(seriesID: "9", page: .init(startIndex: 300, limit: 50))
+        XCTAssertEqual(page.items.first?.seriesID, "9")
+        XCTAssertEqual(page.startIndex, 300)
+        XCTAssertEqual(page.totalCount, 301)
+        let query = try XCTUnwrap(stub.queryItems(forPathSuffix: "/library/metadata/9/allLeaves"))
+        XCTAssertEqual(query.first { $0.name == "X-Plex-Container-Start" }?.value, "300")
+        XCTAssertEqual(query.first { $0.name == "X-Plex-Container-Size" }?.value, "50")
+        XCTAssertEqual(query.first { $0.name == "includeGuids" }?.value, "1")
     }
 
     func testChildrenMapSeasons() async throws {
@@ -2395,6 +2505,35 @@ final class PlexProviderMappingTests: XCTestCase {
             components.queryItems?.first { $0.name == "subtitles" }?.value,
             "none"
         )
+    }
+
+    func testTrackerHistoryReplacesPlexDetailAndPlaybackResume() async throws {
+        let stub = StubHTTPClient()
+        stub.stub(pathSuffix: "/library/metadata/88", json: """
+        {"MediaContainer":{"Metadata":[{"ratingKey":"88","type":"movie","title":"Movie",
+         "Guid":[{"id":"tmdb://123"}],"viewCount":4,"viewOffset":80000,"duration":600000,
+         "Media":[{"id":1,"duration":600000,"container":"mp4","videoCodec":"h264","audioCodec":"aac",
+          "Part":[{"id":2,"key":"/library/parts/2/movie.mp4","container":"mp4"}]}]}]}}
+        """)
+        let history = TrackerWatchHistory(enabled: true)
+        let provider = PlexProvider(session: makeSession(), trackerWatchHistory: history, http: stub)
+        let empty = try await provider.item(id: "88")
+        XCTAssertFalse(empty.hasBeenPlayed)
+        XCTAssertNil(empty.resumePosition)
+        XCTAssertEqual(empty.librarySortValues?.playCount, 0)
+        let snapshot = try TrackerHistorySnapshot(trackerID: "trakt", connectionID: "viewer", observations: [
+            TrackerHistoryObservation(recordID: "pause", kind: .movie, identities: [.external(source: "tmdb", value: "123")],
+                                      fact: .resume(seconds: 45, runtime: 600, updatedAt: nil))
+        ], expectedCount: 1)
+        await history.replace(snapshots: [snapshot])
+        let request = try await provider.playbackInfo(for: "88", mediaSourceID: "1", forceTranscode: false)
+        XCTAssertEqual(request.startPosition, 45, accuracy: 0.001)
+        XCTAssertEqual(request.item.resumePosition, request.startPosition)
+        XCTAssertNotNil(request.playbackSource)
+        await history.setEnabled(false)
+        let server = try await provider.item(id: "88")
+        XCTAssertEqual(server.resumePosition, 80)
+        XCTAssertEqual(server.librarySortValues?.playCount, 4)
     }
 
     func testPlaybackInfoDirectPlaysSupportedContainer() async throws {
