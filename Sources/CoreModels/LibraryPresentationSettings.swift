@@ -5,6 +5,19 @@ import os
 public enum LibraryContentMode: String, CaseIterable, Sendable {
     case recommended, titles, collections, playlists, folders
 
+    public static func supported(for kind: MediaItemKind, provider: any MediaProvider) -> [Self] {
+        if kind == .mixedLibrary { return [.titles, .folders, .recommended] }
+        var result: [Self] = [.titles]
+        if provider.kind != .mediaShare, [.movie, .series, .video].contains(kind) {
+            result.insert(.recommended, at: 0)
+        }
+        if [.movie, .series].contains(kind), let source = provider as? any CapabilityReporting {
+            if source.capabilities.contains(.libraryCollections) { result.append(.collections) }
+            if source.capabilities.contains(.videoPlaylists) { result.append(.playlists) }
+        }
+        return result
+    }
+
     public var displayName: LocalizedStringResource {
         switch self {
         case .recommended: "Recommended"
@@ -49,6 +62,7 @@ public struct LibraryContentLayout: Codable, Hashable, Sendable {
 }
 
 public struct LibraryPresentationSettings: Codable, Equatable, Sendable {
+    public var usesTVList: Bool = false
     public var logoSize: HeroLogoSize
     public var textSize: HeroTextSize
     public var navigation: LibraryContentLayout
@@ -72,7 +86,7 @@ public struct LibraryPresentationSettings: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case logoSize, textSize, navigation, recommendedRows, collectionCoverLayouts
+        case logoSize, textSize, navigation, recommendedRows, collectionCoverLayouts, usesTVList
     }
 
     public init(from decoder: Decoder) throws {
@@ -88,6 +102,7 @@ public struct LibraryPresentationSettings: Codable, Equatable, Sendable {
                 [String: CollectionCoverLayout].self, forKey: .collectionCoverLayouts
             ) ?? [:]
         )
+        usesTVList = try values.decodeIfPresent(Bool.self, forKey: .usesTVList) ?? false
     }
 
     public static func collectionCoverAddress(for row: HomeRowID) -> String {

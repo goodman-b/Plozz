@@ -72,6 +72,15 @@ final class JellyfinTicksTests: XCTestCase {
 }
 
 final class JellyfinProviderMappingTests: XCTestCase {
+    func testServerDatesPreserveMillisecondsAndTimeZone() throws {
+        let plain = try XCTUnwrap(JellyfinProvider.parseDate("2026-03-03T08:00:00Z"))
+        for raw in ["2026-03-03T08:00:00.1239876Z", "2026-03-03T10:00:00.123+02:00"] {
+            let parsed = try XCTUnwrap(JellyfinProvider.parseDate(raw))
+            XCTAssertEqual(parsed.timeIntervalSince(plain), 0.123, accuracy: 0.000001)
+        }
+        XCTAssertNil(JellyfinProvider.parseDate("not-a-date"))
+    }
+
     func testGroupedLatestSortsTelevisionCardsByShowWithoutChangingTheirIdentity() async throws {
         for kind in [ProviderKind.jellyfin, .emby] {
             var session = makeSession()
@@ -995,6 +1004,17 @@ final class JellyfinProviderMappingTests: XCTestCase {
                     }
                     XCTAssertEqual(thumb.path, "/Items/m1/Images/Thumb")
                     XCTAssertTrue(thumb.absoluteString.contains("maxWidth=3840"))
+                    if tags.contains("tagA") {
+                        for preference in ArtworkPreference.allCases {
+                            let detail = ArtworkSettings(preference: preference)
+                                .artworkReferences(for: item, placement: .detailBackdrop, in: .details)
+                            XCTAssertFalse(detail.contains(.remote(thumb)))
+                            guard case .remote(let hero)? = detail.first else { return XCTFail("Missing backdrop") }
+                            XCTAssertTrue(hero.absoluteString.contains("maxWidth=3840"))
+                            let alternate = tags.contains("tagB") && preference != .library
+                            XCTAssertEqual(hero.path, alternate ? "/Items/m1/Images/Backdrop/1" : "/Items/m1/Images/Backdrop")
+                        }
+                    }
                     if tags.contains("tagB") {
                         guard case .remote(let home)? = item.artworkReferences(for: .homeHero).first else {
                             return XCTFail("Expected the existing first backdrop")
@@ -1405,6 +1425,24 @@ final class JellyfinProviderMappingTests: XCTestCase {
             XCTAssertEqual(hits.people.first?.kind, "Director")
             XCTAssertEqual(hits.people.first?.creditIdentity, "tmdb:person:42")
             XCTAssertNotNil(hits.people.first?.imageURL)
+        }
+    }
+
+    func testPersonLookupCannotAuthorizeTitlesOrDiscardThemOnAnOrdinaryFailure() async throws {
+        for (status, titleStatus) in [(403, 200), (404, 200), (403, 500)] {
+            let stub = StubHTTPClient()
+            stub.stub(pathSuffix: "/Users/u1/Items", json: #"{"Items":[{"Id":"movie","Name":"Blue Sky","Type":"Movie"}]}"#,
+                      status: titleStatus)
+            stub.stub(pathSuffix: "/Persons", json: "", status: status)
+            let provider = JellyfinProvider(session: makeSession(), http: stub)
+            do {
+                let page = try await provider.searchIncludingCredits(query: "Blue Sky", limit: 10, excludingLibraries: [])
+                XCTAssertEqual(status, 404)
+                XCTAssertEqual(page.items.map(\.id), ["movie"])
+            } catch {
+                XCTAssertEqual(status, 403)
+                XCTAssertEqual(error as? AppError, .unauthorized)
+            }
         }
     }
 

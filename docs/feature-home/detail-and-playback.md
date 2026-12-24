@@ -12,7 +12,10 @@
 | Provider-native playback identity and resume | `MediaItem.retargetedForPlayback` owns account/item/file routing and cross-source resume reconciliation. Picker IDs are not provider media IDs. |
 | Live account/locality routing | `AppRuntime.PlaybackSourceSelection` remains outside feature core. A detail resolution neither authorizes playback nor replaces the normal inventory/admission gates. |
 
-If an automatically selected movie ID returns Not Found, detail can retry the
+Mobile Home and menu navigation keep the tapped movie's native ID when
+preselection finds only a different membership ID on the same account.
+The detail resolver still ranks the available copies. If an automatically
+selected movie ID returns Not Found, detail can retry the
 tapped, validated movie on the same account once. The missing ID stays out of
 that page's source picker and playback choices. Explicit editions, unverified
 discovery IDs, and authorization failures never trigger this fallback.
@@ -30,6 +33,10 @@ including after a fresh inventory loads. Same-account editions keep their files
 together, with the opened item's list first. File size and automatic or remembered
 selections do not move a row. Locally grouped share files and synthesized
 single-file editions have no server version list and retain their stable fallback order.
+On Apple TV, the detail and Play pickers open on the first row even when a
+different file is checked. Focus alone never changes the playback preference.
+In the Play list, Back cancels from any row. The bottom edge fades while more
+files remain below, unless Reduce Transparency is enabled.
 
 Platform inputs deliberately differ: TV item detail uses the model's picker
 sources; mobile uses `playbackSources` and enriches episode metadata on the same
@@ -304,10 +311,13 @@ queue activity take precedence, including queue items with no measurable progres
 Release days use the viewer's local calendar day, and missing dates are not guessed.
 The UIKit and SwiftUI hero renderers share the localized status and calendar symbol.
 
-On iPhone and iPad the season request icon beside Downloads appears only after
+On iPhone and iPad the season request icon appears only after
 Seerr coverage and any required local episode checks resolve. These checks stay
 off the browsing path and never block the page. On iOS 26 and later, the native
-toolbar expands its shared glass around the late request icon. If coverage
+toolbar expands its shared glass around the late request icon. On a vertical
+toolbar, Downloads stays at the top of the action group and Season Requests
+appears below it with the native insertion animation only. Horizontal toolbars
+keep Season Requests before Downloads at the trailing edge. If coverage
 arrives during a navigation push, only the toolbar insertion waits for native
 entry to finish. Returning to the same page does not replay the entrance.
 Reduce Motion skips it.
@@ -339,7 +349,9 @@ records on both platforms; error dialogs, playback routing and timeouts are unch
   later sparse metadata cannot erase authoritative file choices. Same-account
   alternate files use the same sequential discovery as the Play gate.
   Failure keeps browsing available but never authorizes playback: Play runs its
-  own strict gate. Providers with complete detail inventories incur no extra fetch.
+  own strict gate. Jellyfin can hand a recently validated multi-file inventory
+  to Play once after confirming the viewer's catalog revision; it always
+  negotiates the selected source afresh. Providers with complete detail inventories incur no extra fetch.
   Series heroes enrich the playable episode's ordinary metadata. Explicit
   mobile source/version actions use that episode even while
   the hero shows the series' artwork and description, matching tvOS. Choosing a

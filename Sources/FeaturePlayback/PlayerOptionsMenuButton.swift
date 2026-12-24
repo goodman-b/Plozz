@@ -60,7 +60,7 @@ public struct PlayerOptionsMenuButton: UIViewRepresentable {
     private let kind: Kind
     private var overflowOrigin: PlayerOverflowOrigin?
     private var circadianSettings: NightShiftSettings?
-    private var volumeBoost: PlayerVolumeBoost?
+    private var volumeBoost: VolumeBoostMenuState?
     private var needsSpatialChoice = false
     private let accessibilityIdentifier: String
     private let makeMenu: @MainActor (UIButton) -> UIMenu?
@@ -97,11 +97,11 @@ public struct PlayerOptionsMenuButton: UIViewRepresentable {
         return copy
     }
 
-    func refreshingOptions(circadian: NightShiftSettings?, audio: PlayerAudioEffects?) -> Self {
+    func refreshingOptions(circadian: NightShiftSettings?, audio: PlayerControlsModel?) -> Self {
         var copy = self
         copy.circadianSettings = circadian
-        copy.volumeBoost = audio?.volumeBoost
-        copy.needsSpatialChoice = audio?.spatialBoostPrompt != nil
+        copy.volumeBoost = audio.flatMap { VolumeBoostMenuState($0) }
+        copy.needsSpatialChoice = audio?.audioEffects.spatialBoostPrompt != nil
         return copy
     }
 
@@ -123,6 +123,9 @@ public struct PlayerOptionsMenuButton: UIViewRepresentable {
     public func updateUIView(_ uiView: UIButton, context: Context) {
         guard let button = uiView as? PlayerOptionsMenuControl else { return }
         button.tintColor = context.environment.playerControlTint
+        if context.environment.playerTabletopControls {
+            button.configureTile(nativeGlass: context.environment.playerUsesNativeGlass)
+        }
         button.menuProvider = { [weak button] in
             guard let button else { return nil }
             return makeMenu(button)
@@ -154,6 +157,25 @@ public struct PlayerOptionsMenuButton: UIViewRepresentable {
 }
 
 final class PlayerOptionsMenuControl: UIButton {
+    private var usesNativeTile: Bool?
+
+    // UIKit must present the menu from the entire tile, not just the symbol.
+    func configureTile(nativeGlass: Bool) {
+        guard usesNativeTile != nativeGlass else { return }
+        usesNativeTile = nativeGlass
+        var tile: UIButton.Configuration
+        if nativeGlass, #available(iOS 26, *) {
+            tile = .glass()
+        } else {
+            tile = .gray()
+        }
+        tile.image = configuration?.image ?? image(for: .normal)
+        tile.cornerStyle = .fixed
+        tile.background.cornerRadius = 14
+        tile.contentInsets = .zero
+        configuration = tile
+    }
+
     private var overflowAnchor: PlayerOptionsMenuControl?
     var presentationInteraction: UIContextMenuInteraction? { overflowAnchor?.contextMenuInteraction ?? contextMenuInteraction }
 
@@ -194,9 +216,9 @@ final class PlayerOptionsMenuControl: UIButton {
     private var snapshot: UIMenu?
     var presentedMenu: UIMenu? { overflowAnchor?.presentedMenu ?? snapshot }
     private var circadianSettings: NightShiftSettings?
-    private var volumeBoost: PlayerVolumeBoost?
+    private var volumeBoost: VolumeBoostMenuState?
 
-    func updateOptions(circadian: NightShiftSettings?, volumeBoost: PlayerVolumeBoost?) {
+    func updateOptions(circadian: NightShiftSettings?, volumeBoost: VolumeBoostMenuState?) {
         guard circadian != circadianSettings || volumeBoost != self.volumeBoost else { return }
         circadianSettings = circadian
         self.volumeBoost = volumeBoost

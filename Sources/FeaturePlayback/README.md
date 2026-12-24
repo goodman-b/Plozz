@@ -4,6 +4,11 @@ Aether-primary playback coordination, engine-agnostic playback surface, resume
 reporting back to the server, caption style rules, trickplay scrubbing,
 and the diagnostics overlay.
 
+On Apple TV, if preparation fails because the selected version is unavailable,
+**Choose a version** offers the other files in the current inventory without
+another discovery request. **Retry** still requests the original file. A server
+fallback never silently replaces an explicit selection.
+
 ### Trailers before playback
 
 The initial player presentation resolves the feature's source and version
@@ -228,7 +233,10 @@ bounded language-match/accessibility flags without track titles or URLs.
     of 24-point titles, 17-point body text, and 14-point metadata. Card geometry,
     weights, and controls retain their existing styling; TV keeps its separate
     across-the-room type scale.
-- **Song identification** (#351) — `SongRecognizer` feeds the engine's
+- **Song identification** (#351) — `SongRecognitionKit` shares matching,
+  expiry, tap lifecycle and service links with the native Mac player.
+  `EngineTransport.DecodedSongTap` supplies the same bounded stream on both
+  software and loopback video routes. `SongRecognizer` feeds the engine's
   decoded-audio tap (not the microphone) to ShazamKit's streaming matcher while
   a title plays, when the profile's **Identify songs** setting is on. A song is
   shown beside the Info card only after a second match whose offset advances
@@ -312,8 +320,9 @@ bounded language-match/accessibility flags without track titles or URLs.
   real local-catalog recognition separately. Fingerprinting is not free, and
   simulator measurements do not establish device energy or native-route cost.
   Matching Apple's music catalog also requires enabling ShazamKit under the
-  app identifier's **App Services** in the Apple Developer portal. Local custom
-  catalog tests do not verify that service authorization.
+  app identifier's **App Services** in the Apple Developer portal, separately
+  for each app ID including the Mac app. Local custom catalog tests and hosted
+  fixtures do not verify that service authorization.
 - **Subtitle rendering** — `SubtitleOverlayView` draws in-app captions from
   sidecars, Plozzigen decoders, and `NativeSubtitleCueOutput` for native legible
   tracks. `SubtitleStyleRules` remains the reduced AVPlayer styling adapter
@@ -431,6 +440,38 @@ so iPhone Duo does not reserve a side strip beside the video and custom controls
 This is a stable presentation policy, not a controls-visibility toggle; physical
 safe-area protection, aspect-ratio fitting, and the browsing/embedded Live TV
 page's native bars are unchanged.
+
+On iOS 27.1 and later, an active horizontal display division puts fullscreen
+video and subtitles above the fold and the existing touch controls below it.
+Both panes accept playback gestures. The title, timeline and actions have their
+own rounded glass tiles. In tabletop mode each native menu opens from its
+own button, including its glass background. Brightness and volume flank the playback buttons
+at full row height when level gestures are enabled. Each tile shows a faint
+level that brightens on touch. Drag vertically to adjust without shifting the playback buttons.
+Buttons and level sliders share the same native press lift, limited to
+3 points into the 8-point gap between tiles.
+Scrubbing expands the timeline into the rows above and below while keeping
+its center steady. Tap the empty strip below the tabs to hide the controls.
+Opening an on-demand panel raises the tabs just enough to fit the card below,
+replacing the playback tiles, level controls and timeline. The panel fades in once the tabs
+settle. Switching tabs keeps the row in place. Tab labels share the available
+width and scroll horizontally if they cannot fit. Landscape panels use the
+same height even when Info reserves space for a song match.
+Opening a menu blocks input without removing the level tiles.
+The lower pane mirrors a small copy of the current decoder frame without
+adding a material tint or boosting saturation. The blurred
+reflection is brightest near the fold and diffuses at both edges
+as it fades into black. The image extends past the fade
+so the whole frame isn't compressed into the visible glow.
+While folding, the mirror can appear in unused space below the picture
+before the horizontal division activates. At 90 degrees it reaches the
+bottom edge. Closing farther shortens the bottom fade, while opening toward
+flat contracts, softens and dims the reflection.
+The picture eases into and out of the upper pane when the division changes
+state. The mirror fades in when its first frame arrives.
+Reduce Transparency leaves the lower background black. Flat
+and book layouts, inline previews and external displays keep their usual layout.
+
 The engine, video surface, and its native parent remain mounted across expansion, return,
 and rotation. Dark inline previews mirror that same compositor surface above, below,
 and into available side gutters with native blur and gradual transparency fades.
@@ -507,6 +548,27 @@ automatically** defaults on per profile. It applies to playing inline video,
 including Live TV, but not paused video, radio, disc menus, multiview or an
 iPad app running on a Mac. Turning it off leaves manual PiP, AirPlay and
 background audio independent.
+
+On iPhone and iPad, a non-interactive external display scene hosts the fullscreen
+video and subtitles at the display's preferred mode. On iOS 27 and later, the
+device player registers a scene accessory for its entire presentation, including
+recovery. Earlier systems connect the scene from the manifest. Transport controls stay
+on the device. Guide previews, multiview, interactive menus, PiP and AirPlay
+do not use this output. During external playback, iPhone allows Auto-Lock.
+iPad keeps the foreground playback wake lease because Auto-Lock can blank
+the connected display. When the fullscreen controls hide during playback,
+the iPad dims its own screen to minimum brightness. Showing controls, pausing,
+leaving the foreground or disconnecting restores the prior brightness unless
+the viewer changed it elsewhere. This is not screen sleep.
+
+Both request continued background playback. If the external window goes away
+while the device scene is inactive, the frontmost player keeps its session
+only while the same HDMI, DisplayPort or Thunderbolt audio route remains.
+Losing that route or returning without a display ends this exception.
+The system and adapter determine whether video remains visible after a manual lock. If iOS
+backgrounds the entire app, Aether's software renderer switches to audio only
+outside PiP. Disconnecting restores local playback and the user's background
+audio policy.
 
 Only AVKit initiates automatic PiP. An eligible player stays playing through
 inactivity (including Control Center); VOD checkpoints without capturing a
@@ -591,7 +653,7 @@ reducing text. The fixed-height player additionally prioritizes remaining time
 over an episode qualifier rather than stacking the decorations or wrapping text.
 
 Settings > Playback > **Player tabs** controls Chapters, Cast, Episodes, Playlist,
-and Continue Watching independently on TV, iPhone, and iPad. All five default on;
+and Continue Watching independently on TV, iPhone, iPad and native Mac. All five default on;
 existing Continue Watching choices are preserved. Info is always available.
 The profile-scoped preferences filter the shared tab list without changing its
 order or fixed panel height. Enabled tabs still require relevant content.
@@ -758,6 +820,8 @@ its snapshot. In landscape, late changes to More do not dismiss an open
 Audio or Subtitles menu while its control remains available.
 Volume Boost stays open for repeated changes and follows the level the
 player actually applies, even if playback resumes after the menu opens.
+When the selected track or spatial audio requirement changes, the open menu
+refreshes its actions even if the applied percentage stays the same.
 The menu gives way to the spatial audio prompt when consent is required.
 `PlayerMenuPresentation` releases editor requests only after native
 menu dismissal completes. Context changes invalidate pending requests and old
@@ -795,8 +859,10 @@ the picker, even alongside a named mix. The original track metadata is unchanged
 For original-file Silo playback, an embedded subtitle's extraction URL and its
 demuxed stream share one row, keyed by the absolute stream index, not the
 inventory position or language. Standalone sidecars remain separate.
-After a quality change that renews sidecar URLs, both subtitle picks restore
-their named track rather than the first track in the same language.
+After a quality change, `PlaybackTrackSnapshot` preserves both subtitle picks
+across Mac, mobile and TV. A delayed decoder inventory is not an Off selection.
+Renewed sidecars match by provider identity or name and role, not language
+alone or a reassigned URL.
 Silo's inventory track ID keeps the selection even when changing quality moves
 the same subtitle between a server sidecar and an embedded stream.
 Colliding subtitle labels first expose known format differences, such as SRT,
@@ -2046,9 +2112,10 @@ releases only its owned tap.
 Manual movie audio selections remember the track for the same profile, account,
 movie and file, independently of the per-series audio-memory toggle. Playback checks
 current track metadata before reusing a stream index. Only the language preference
-travels across servers and versions. Silo's server audio ordinals are not
-container stream IDs. Original MPEG-TS files can also have different provider
-and decoder indices. Match their audio inventories by unambiguous metadata,
+travels across servers and versions. The Mac and mobile/TV players share
+`SeriesTrackMemory`, initial track selection and decoder inventory matching.
+Silo's audio ordinals and original MPEG-TS provider indexes can differ from
+the decoder's stream IDs. Match those inventories by unambiguous metadata,
 not overlapping numbers. Without a language tag or declared default, transport
 movies start on the first usable program mix. Rendition changes map back to a provider
 row only when the metadata identifies it.
@@ -2863,6 +2930,10 @@ Real-server playback automation is documented in
 Its synthetic harness checks and real-server results are separate; neither a
 missing provider/configuration nor a skipped XCTest is a successful live run.
 
+`CoreModels.VideoPlaylistPlaybackContext` owns the sparse, account-scoped
+playlist and shared page loads. FeaturePlayback re-exports the type for
+existing clients. The native Mac shell uses it without linking the UIKit player.
+
 The player's Playlist tab uses standalone, full-height media cards spaced like
 Cast. Episodes uses one continuous row across seasons in an Info-style panel,
 without season tabs or a width-limited season rail. Each numbered episode shows
@@ -2943,6 +3014,18 @@ hidden episode still; blur mode blurs only the artwork, not its numbered badge.
 
 ## Siri Remote input
 
+On Apple TV, paused video stops advertising Pause to Now Playing while Play
+and Toggle remain available when playback is allowed. A zero playback rate
+during buffering or seeking is not a viewer pause. Some TVs still send Pause
+for both button presses. A second remote Pause resumes a viewer-paused video
+only when it is ready in the foreground, outside seeks, scrubbing and panels.
+Explicit Pause shortcuts remain idempotent.
+
+If tvOS delivers neither Play nor a UIKit press, the focused video player can
+resume a viewer pause from the Siri Remote's GameController button X. The
+player ignores this fallback during scrubbing and in panels, and counts
+overlapping deliveries from all three routes as one press.
+
 `ScrubGestureInterpreter` routes upward and downward swipes through the same
 actions as the corresponding directional presses: Up reaches the track controls
 (or a pending Skip/Up Next affordance), and Down opens Info. Scrubbing locks after
@@ -3019,8 +3102,9 @@ controls body, so moving the timeline does not rebuild unrelated menus and
 controls. Preserve the existing reveal/fade, playhead, and thumbnail animations
 when optimizing this path; removing visual polish is not a performance fix.
 
-`PlayerScrubTrackSurface` uses a light 22%-white translucent fill when Liquid
-Glass is reduced, shared by TV, touch, and live timelines. This is a flat,
+`PlayerScrubTrackSurface` uses a light 22%-white translucent performance fill
+shared by TV, touch, and live timelines. On tvOS, explicitly reducing transparency
+uses the corresponding opaque gray for both the track and controls. This is a flat,
 non-adaptive tint with no blur or refraction. Other performance-mode panels keep
 their existing dark surfaces; timeline-specific lightening does not change the
 global fallback material. Buffered and played fills still layer above the track.
@@ -3086,22 +3170,27 @@ The horizontal Cast row realizes only nearby faces on its first visit instead
 of constructing all twenty glass cards. Its fixed-height lazy row remains
 mounted underneath person details, preserving the scroll offset and native
 return-focus target after a deep drill; no artwork prewarming is required.
-The subtitle track menu resolves only its selected track when it opens.
+Cast and Chapters track horizontal focus inside the open row, without rebuilding
+the tab bar for every move. Info actions read their own focus and expand without
+animating their width on legacy TVs. The subtitle track menu realizes rows lazily
+when it opens at the top, but mounts a deeper selection before handing it focus.
 System-caption font resolution belongs to the font editor, not track-list focus.
 Panel glass is rendered on a separate background layer, not around the changing
-content subtree. On supported systems, the normal player keeps Liquid Glass
-instead of using source format, bitrate, or hardware memory to select a cheaper
-surface. The previous cutoffs were deliberate performance tradeoffs; the new
-path reduces first-visit and focus work while keeping the material. Both shells
-still honor the existing profile/OS transparency resolution, and older OS
-versions retain their non-glass fallback.
+content subtree. The independent TV controls, Skip and Up Next hosts receive the
+shell's hardware tier and effective Reduce Transparency setting. On Apple TV HD and first-generation
+Apple TV 4K, the player uses flat surfaces, shadow-free media cards and a shorter
+Info reveal. Resting tabs, panels, media cards and buttons share the unbuffered
+timeline's fill, with limited video bleed on bright frames.
+Reduce Transparency takes precedence. Other supported devices retain native glass;
+source format and bitrate do not select the material. TV media cards keep the focus
+ring and lift without a second shadow over the glass. The Cast row sizes its
+visible cells from the first layout rather than waiting for the detail mask's measurements.
 
 tvOS transport badges use CoreUI's `PlayerControlButton`. Live TV multiview
 actions retain visible title-and-icon labels with the same `playerGlassButton`
 modifier, including native menus without replacing their behavior. Transport
 icons keep accessible titles. Do not set a blanket foreground on their containing screen:
-native glass owns label contrast, focus and material. Only the existing
-reduced-transparency path uses the shared frosted fallback.
+native glass owns label contrast, focus and material when available.
 
 The real app enters the synthetic comparison through its normal profile route;
 Settings exposes **Player marker examples** only in Debug builds after Developer

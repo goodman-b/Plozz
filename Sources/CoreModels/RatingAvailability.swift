@@ -45,8 +45,46 @@ public struct RatingAvailability: Sendable {
     public private(set) var servers: [RatingCategory: Set<String>] = [:]
     public private(set) var coverage: [RatingCategory: [RatingProviderID: Set<String>]] = [:]
     public private(set) var incomplete = false
+    public private(set) var onlineProviders: Set<RatingProviderID> = []
 
     public init() {}
+
+    public func providers(for category: RatingCategory, settings: DetailPageSettings) -> [RatingProviderID] {
+        let known = settings.orderedSources.filter {
+            $0 != .provider && (!$0.isAnimeOnly || category == .anime)
+        }.map { RatingProviderID($0) }
+        return settings.orderedProviders(known + names.keys.filter { $0.source == .provider })
+    }
+
+    public func includingOnline(_ providers: [RatingProviderID: String]) -> Self {
+        var result = self
+        result.names.merge(providers) { existing, _ in existing }
+        result.onlineProviders.formUnion(providers.keys)
+        return result
+    }
+
+    public func found(_ id: RatingProviderID, category: RatingCategory, online: Set<RatingSource>) -> Bool {
+        online.contains(id.source) || onlineProviders.contains(id) || coverage[category]?[id] != nil
+    }
+
+    public static func preview(_ ids: [RatingProviderID], names: [RatingProviderID: String]) -> [ExternalRating] {
+        ids.map { id in
+            var rating = ExternalRating(source: id.source, value: 8, scale: .outOfTen)
+            switch id.source {
+            case .rottenTomatoes, .rottenTomatoesAudience, .critic, .anilist:
+                rating = .init(source: id.source, value: 80, scale: .percent)
+            case .metacritic:
+                rating = .init(source: id.source, value: 80, scale: .outOfHundred)
+            case .letterboxd:
+                rating = .init(source: id.source, value: 4, scale: .outOfFive)
+            case .provider:
+                rating.providerDisplay = .init(sourceID: String(id.key.dropFirst("provider:".count)),
+                                               name: names[id] ?? id.source.displayName, value: "80/100")
+            default: break
+            }
+            return rating
+        }
+    }
 
     mutating func record(_ ratings: [ExternalRating], category: RatingCategory, server: String) {
         servers[category, default: []].insert(server)

@@ -3,6 +3,7 @@ import Foundation
 import OpenSubtitlesService
 import AVFoundation
 import Observation
+import SongRecognitionKit
 import CoreModels
 import CoreNetworking
 import CoreUI
@@ -159,6 +160,9 @@ public final class PlayerViewModel {
     /// including startup and buffering when the engine is not advancing frames.
     /// Visibility and scene activity are separate gates owned by the view.
     var wantsForegroundDisplayAwake: Bool {
+        #if os(iOS)
+        if controls.presentation.externalDisplayAllowsSleep { return false }
+        #endif
         guard intendsPlayback, !didStop, !didReachNaturalEnd else { return false }
         switch phase {
         case .loading, .ready: return true
@@ -1587,11 +1591,8 @@ public final class PlayerViewModel {
 
             var request = resolved.request
             if isCinemaPreview {
-                request.suppressOrdinaryWatchReporting = true
-                request.item.isExtra = true
-                request.item.isTrailer = cinemaSession?.current?.isTrailer == true
-                request.chapters = []
-                request.startPosition = resumeOverride ?? startPositionOverride ?? 0
+                request.configureCinemaPreview(isTrailer: cinemaSession?.current?.isTrailer == true,
+                                               startPosition: resumeOverride ?? startPositionOverride ?? 0)
             }
             if let history = provider.trackerWatchHistory, history.enabled, !request.suppressOrdinaryWatchReporting {
                 request.item = history.project(request.item)
@@ -1819,6 +1820,7 @@ public final class PlayerViewModel {
             options.subtitleLanguage = behavior.resolvedPreferredLanguage
             options.startPosition = itemID == self.itemID ? startPosition : 0
             options.isCinemaPreview = isCinemaPreview
+            options.promotionalAssetID = cinemaSession?.current?.promotionalAssetID
             if itemID == self.itemID, let retry = streamingQuality.fallbackCodec { options.codec = retry }
             let source = itemID == self.itemID ? (streamingMediaSourceID ?? mediaSourceID) : mediaSourceID
             let preferenceItem: MediaItem?
@@ -1830,27 +1832,16 @@ public final class PlayerViewModel {
                 preferenceItem = nil
             }
             if let item = preferenceItem {
-                options.rememberedMovieAudio = seriesMemory.rememberedMovieAudio(for: item)
-                options.rememberedSeriesAudio = seriesMemory.rememberedSeriesAudio(for: item)
-                options.preferredAudioLanguages = preferredAudioLanguages(
+                let languages = preferredAudioLanguages(
                     for: item, originalLanguage: await resolvedOriginalAudioLanguage(for: item)
                 )
-                let rule = effectiveSubtitleRule(for: item)
-                options.subtitleMode = rule.mode
-                options.subtitleLanguage = rule.preferredLanguage
-                if let remembered = rememberedSubtitle(for: item) {
-                    switch remembered {
-                    case .off: options.subtitlesOff = true
-                    case .language(let language, _):
-                        options.subtitleMode = remembered.mode(over: rule.mode)
-                        options.subtitleLanguage = language
-                    }
-                }
+                seriesMemory.configureAudio(in: &options, for: item, languages: languages)
+                SubtitleStartupSelection(remembered: rememberedSubtitle(for: item),
+                                         rule: effectiveSubtitleRule(for: item), behavior: behavior).configure(&options)
             }
             if let snapshot = streamingTrackSnapshot, itemID == self.itemID {
                 options.audioTrack = snapshot.audio
-                options.subtitleTrack = snapshot.primary
-                options.subtitlesOff = snapshot.primary == nil
+                snapshot.configureSubtitles(in: &options)
             }
             do {
                 request = try await provider.playbackInfo(
@@ -2181,12 +2172,7 @@ public final class PlayerViewModel {
         for item: MediaItem,
         originalLanguage: String?
     ) -> [String] {
-        AudioLanguagePolicy.preferredAudioLanguages(
-            remembered: rememberedAudioLanguage(for: item),
-            preference: effectiveAudioPreference(for: item),
-            originalLanguage: originalLanguage,
-            deviceLanguage: LanguageMatch.deviceLanguageCode
-        )
+        seriesMemory.preferredAudioLanguages(for: item, policy: audioPolicy, originalLanguage: originalLanguage)
     }
 
     /// Resolves original language only when it can affect the decision.
@@ -2198,11 +2184,7 @@ public final class PlayerViewModel {
     private func resolvedOriginalAudioLanguage(
         for item: MediaItem
     ) async -> String? {
-        if rememberedAudioLanguage(for: item) != nil { return nil }
-        guard effectiveAudioPreference(for: item) == .original else {
-            return nil
-        }
-        return await ArtworkRouter.shared.originalAudioLanguage(for: item)
+        await seriesMemory.resolvedOriginalAudioLanguage(for: item, policy: audioPolicy)
     }
 
     /// TEMPORARY playback-language trace. One line per resolved load, never per
@@ -2280,31 +2262,13 @@ public final class PlayerViewModel {
         let tracks = engine.audioTracks
         guard tracks != lastDiscoveredAudioInventory else { return }
         lastDiscoveredAudioInventory = tracks
-        if let choice = request.rememberedSeriesAudio, choice.hasMix {
-            // Provisional tracks may arrive before the full decoder inventory. Match again
-            // only when it changes, and use the decoder's IDs, not provider ordinals.
-            let enriched = request.enrichedAudioTracks(tracks, engine: currentEngineKind)
-            if let track = choice.match(in: enriched), track.id != active,
-               let actual = tracks.first(where: { $0.id == track.id }) { engine.selectAudioTrack(actual) }
-            return
-        }
-        let independent = request.independentAudioIDs(engine: currentEngineKind)
-        let mapped = independent ? request.preferredAudioTrack(in: request.audioTracks)
-            .flatMap { request.decoderAudioTrack(for: $0, in: tracks) } : nil
-        guard let track = request.rememberedMovieAudio?.match(in: tracks, copyID: request.audioSourceID, decoderLocal: independent)
-            ?? mapped ?? AudioLanguagePolicy.regionalTrack(request.preferredAudioLanguages, in: tracks)
-            ?? (request.rememberedMovieAudio == nil ? request.transportAudioPreference(in: tracks) : nil) else { return }
-        awaitsDiscoveredAudio = false
+        guard let track = request.discoveredAudioTrack(in: tracks) else { return }
+        awaitsDiscoveredAudio = request.rememberedSeriesAudio?.hasMix == true
         if track.id != active { engine.selectAudioTrack(track) }
     }
 
     private func resolveAudioTrack(in request: inout PlaybackRequest) {
-        request.rememberedMovieAudio = seriesMemory.rememberedMovieAudio(for: request.item)
-        request.rememberedSeriesAudio = seriesMemory.rememberedSeriesAudio(for: request.item)
-        let indexed = request.decoderIndexedAudioTracks
-        request.preferredAudioTrackID = request.preferredAudioTrack(in: indexed)?.id
-            ?? AudioLanguagePolicy.fallbackTrackID(preferredLanguages: request.preferredAudioLanguages,
-                                                   tracks: indexed)
+        seriesMemory.resolveAudioTrack(in: &request)
     }
 
     /// Remembered movie/series language; only series memory is gated by its toggle.
@@ -2525,6 +2489,9 @@ public final class PlayerViewModel {
         }
         #endif
         engine.setBackgroundAudioEnabled(playbackSettings.backgroundAudio)
+        #if os(iOS)
+        if controls.externalDisplayActive { engine.setExternalDisplayActive(true) }
+        #endif
         let titles = Self.titleLines(for: request.item)
         if let systemVideoAdmission, !systemVideoAdmission(request.item) {
             phase = .failed(.accessRestricted)
@@ -2586,14 +2553,7 @@ public final class PlayerViewModel {
         awaitsDiscoveredAudio = actualEngineKind == .plozzigen
             // A cross-server import during load now owns track selection.
             && request.rememberedSeriesAudio == self.request?.rememberedSeriesAudio
-            && (!request.isTranscoding || request.independentAudioIDs(engine: actualEngineKind))
-            && !request.usesUnidentifiedDiscTimeline
-            && (request.rememberedSeriesAudio?.hasMix == true
-                || request.hasTransportAudioInventory
-                || (request.preferredAudioTrack(in: request.decoderIndexedAudioTracks) == nil
-                    && (request.rememberedMovieAudio != nil || request.preferredAudioLanguages.contains {
-                        $0.contains("-") || $0 == "cmn" || $0 == "yue"
-                    })))
+            && request.needsDiscoveredAudio
         restoreDiscoveredAudio()
         startSongWatch()
         streamingQuality.preparation = .waitingForVideo
@@ -2909,8 +2869,18 @@ public final class PlayerViewModel {
     }
 
     #if os(iOS)
+    func setExternalDisplayActive(_ active: Bool) {
+        guard controls.externalDisplayActive != active, !didStop || !active else { return }
+        controls.presentation.externalDisplayActive = active
+        automaticPiP.cancel()
+        engine.setExternalDisplayActive(active)
+        guard !didStop else { return }
+        if !active && isInBackground { suspendForBackground() }
+        nowPlaying?.refresh()
+    }
+
     private func prepareAutomaticPictureInPicture() -> Bool {
-        phase == .ready && intendsPlayback && !isDiscMenuPlayback && !didStop
+        !controls.externalDisplayActive && phase == .ready && intendsPlayback && !isDiscMenuPlayback && !didStop
             && automaticPiP.prepare(for: engineToken)
     }
     #endif
@@ -2936,10 +2906,12 @@ public final class PlayerViewModel {
         // the moment the phone was put down. The checkpoint above still runs, so
         // resume position stays correct either way.
         if (playbackSettings.backgroundAudio && phase == .ready)
+            || controls.externalDisplayActive
             || pictureInPictureEngine?.continuesPlaybackInBackground == true {
             HandoffDiagnostics.emit(
                 "session SUSPEND_CONTINUING vm=\(instanceID) pausedIntent=\(!intendsPlayback)"
                     + " backgroundAudio=\(playbackSettings.backgroundAudio)"
+                    + " wired=\(controls.externalDisplayActive)"
                     + " external=\(pictureInPictureEngine?.continuesPlaybackInBackground == true)"
             )
             return
@@ -2951,7 +2923,7 @@ public final class PlayerViewModel {
         // routes through `cancelResumeConfirm()` so a recovery loop can't wake the
         // engine back up as the app suspends.
         if intendsPlayback {
-            applyPaused(true, origin: "scene-suspension")
+            applyPaused(true, origin: .sceneSuspension)
         }
     }
 
@@ -2988,6 +2960,7 @@ public final class PlayerViewModel {
     }
 
     public func externalPlaybackChanged(continuing: Bool, whileAppInBackground: Bool) {
+        controls.presentation.systemPresentationActive = continuing
         automaticPiP.cancel()
         // Restoration also ends the window, but must not pause the returning player.
         guard !continuing, whileAppInBackground, isInBackground, !didStop else { return }
@@ -3031,43 +3004,21 @@ public final class PlayerViewModel {
     /// the microphone) and keeps the song card on the song Shazam hears, so
     /// the Info card can show it. Restarts its tap when a reload ends the old one,
     /// and starts over on every seek (see `requestSeek`).
-    @ObservationIgnored private var songWatch: SongRecognitionController?
+    @ObservationIgnored private lazy var songWatch = SongRecognitionLifecycle(model: controls.songRecognition)
 
     private func startSongWatch() {
         guard !isCinemaPreview, !OfflineMode.shared.isEnabled, playbackSettings.identifySongs, intendsPlayback, phase == .ready,
               !didStop, !controls.isSeeking else { return }
-        guard songWatch == nil else { return }
-        controls.songRecognition.resumeExpiry()
         let engine = engine
-        let controls = controls
-        let watch = SongRecognitionController(
-            install: { [weak controls] in
-                let stream = engine.installSongTap()
-                let available = stream != nil
-                if controls?.songRecognition.isAvailable != available {
-                    controls?.songRecognition.isAvailable = available
-                }
-                return stream
-            },
+        songWatch.start(
+            install: { engine.installSongTap() },
             remove: { engine.removeSongTap() },
-            report: { [weak self] song in
-                self?.controls.songRecognition.heard(song)
-            },
             playbackTime: { engine.audioTapPresentationTime }
         )
-        songWatch = watch
-        watch.start()
     }
 
     private func stopSongWatch(clear: Bool = true, preserveAvailability: Bool = false) {
-        songWatch?.stop()
-        songWatch = nil
-        if clear {
-            controls.songRecognition.heard(nil)
-            if !preserveAvailability { controls.songRecognition.isAvailable = false }
-        } else {
-            controls.songRecognition.pauseExpiry()
-        }
+        songWatch.stop(clear: clear, preserveAvailability: preserveAvailability)
     }
 
     /// Requests a committed seek. Coalesces rapid presses and defers the engine
@@ -3241,19 +3192,31 @@ public final class PlayerViewModel {
     }
 
     public func setPaused(_ paused: Bool) {
-        applyPaused(paused, origin: "transport")
+        applyPaused(paused, origin: .transport)
     }
 
     public func yieldToHomeView() {
         nowPlaying?.deferInitialActivation()
-        applyPaused(true, origin: "homeView")
+        applyPaused(true, origin: .homeView)
     }
 
+    private enum PauseOrigin: String {
+        case transport, homeView, seek
+        case sceneSuspension = "scene-suspension"
+        case systemCommand = "system-command"
+        case systemResign = "system-resign"
+        case systemStop = "system-stop"
+    }
+
+    #if os(tvOS)
+    @ObservationIgnored private var pausedByViewer = false
+    #endif
+
     @discardableResult
-    private func applyPaused(_ paused: Bool, origin: String) -> Bool {
+    private func applyPaused(_ paused: Bool, origin: PauseOrigin) -> Bool {
         guard !didStop, !didReachNaturalEnd else { return false }
         HandoffDiagnostics.emit(
-            "session PLAYBACK_INTENT vm=\(instanceID) origin=\(origin)"
+            "session PLAYBACK_INTENT vm=\(instanceID) origin=\(origin.rawValue)"
                 + " fromPaused=\(!intendsPlayback) paused=\(paused) loading=\(phase == .loading)"
                 + " engineReady=\(engine.status == .ready) enginePaused=\(engine.isPaused)"
         )
@@ -3262,6 +3225,9 @@ public final class PlayerViewModel {
         // that the engine's transient post-seek pause can't corrupt.
         intendsPlayback = !paused
         controls.intendsPause = paused
+        #if os(tvOS)
+        pausedByViewer = paused && (origin == .transport || origin == .systemCommand)
+        #endif
         #if os(iOS)
         if paused { automaticPiP.cancel() }
         #endif
@@ -3741,7 +3707,7 @@ extension PlayerViewModel: SeekScrubCoordinatorHost {
     var seekEngine: any VideoEngine { engine }
     var seekIntendsPlayback: Bool { intendsPlayback }
     var seekDidStop: Bool { didStop }
-    func seekApplyPaused(_ paused: Bool) { applyPaused(paused, origin: "seek") }
+    func seekApplyPaused(_ paused: Bool) { applyPaused(paused, origin: .seek) }
     func seekDidSettle() { startSongWatch() }
 }
 
@@ -4216,6 +4182,9 @@ extension PlayerViewModel: VideoNowPlayingHost {
     var nowPlayingDuration: TimeInterval { engine.duration }
     var nowPlayingSpeed: Double { temporarySpeedBoostRate ?? controls.playbackSpeed }
     var nowPlayingPaused: Bool { !intendsPlayback }
+    #if os(tvOS)
+    var canResumeFromRepeatedPause: Bool { pausedByViewer && !controls.isPanelOpen }
+    #endif
     var nowPlayingAdvancing: Bool { engine.preventsDisplaySleep }
     var nowPlayingReady: Bool {
         phase == .ready && !didStop && !isRecoveringAfterForeground
@@ -4229,7 +4198,7 @@ extension PlayerViewModel: VideoNowPlayingHost {
     var nowPlayingForwardInterval: TimeInterval { playbackSettings.skipForwardInterval.seconds }
     var nowPlayingCanPlay: Bool {
         #if os(iOS)
-        return !isInBackground || playbackSettings.backgroundAudio
+        return !isInBackground || playbackSettings.backgroundAudio || controls.externalDisplayActive
             || pictureInPictureEngine?.continuesPlaybackInBackground == true
         #else
         return !isInBackground
@@ -4242,7 +4211,7 @@ extension PlayerViewModel: VideoNowPlayingHost {
         // already applied, and let the transport reveal and restart its countdown
         // once the intent is in place (see `RemotePlayPauseInput`).
         guard controls.remotePlayPause.admit(.systemCommand) else { return }
-        if applyPaused(paused, origin: "system-command") {
+        if applyPaused(paused, origin: .systemCommand) {
             controls.remotePlayPause.onSystemCommand?()
         }
         #if os(iOS)
@@ -4259,13 +4228,13 @@ extension PlayerViewModel: VideoNowPlayingHost {
 
     /// Another session took Now Playing. Not viewer input, so it never reveals
     /// the transport or counts as a press's echo.
-    func nowPlayingResigned() { applyPaused(true, origin: "system-resign") }
+    func nowPlayingResigned() { applyPaused(true, origin: .systemResign) }
 
     func nowPlayingSeek(to seconds: TimeInterval) { requestSeek(to: seconds, origin: "now-playing") }
     func nowPlayingPlayEpisode(_ item: MediaItem) { playEpisode(item) }
     func nowPlayingStop() {
         nowPlaying?.end()
-        applyPaused(true, origin: "system-stop")
+        applyPaused(true, origin: .systemStop)
         shouldDismiss = true
     }
 }

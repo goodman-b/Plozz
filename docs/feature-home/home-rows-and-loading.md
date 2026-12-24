@@ -343,8 +343,9 @@ release when it is still present, without retaining the old feed.
 The date has two lines: an abbreviated weekday for the viewer’s current calendar
 week, or an abbreviated month otherwise, above the day number. The lines align
 at their visible trailing edges, including for narrow digits. The number always
-shares its baseline with the release cue. The footer places that baseline and
-both side edges at the Continue Watching content inset. These are part of the card,
+shares its baseline with the release cue. The footer uses the same inset for that
+baseline and both sides: 24 pt on Apple TV at standard density and text size,
+and the Continue Watching inset (normally 12 pt) on iPhone and iPad. These are part of the card,
 not optional captions. Editing a row can restore Posters or Landscape independently,
 or select Featured; saved overrides are not migrated. Poster and Landscape keep
 their usual caption policy. Showcase still reports the focused release to the hero.
@@ -595,7 +596,10 @@ failure does not replace a successful history response with that failure.
 
 In tracker-only mode, `TrackerHistoryFeed` verifies playable matches against
 the viewer's libraries. A failed title batch or show lookup does not discard
-other verified matches. Only complete episode rosters can supply a show.
+other verified matches. If the bulk episode lookup times out, the feed discards
+partial pages and tries individual shows within the same failure budget.
+Only complete episode rosters can supply a show. Verified parents fill missing
+series posters, backdrops and logos without replacing episode stills.
 The scan stops issuing reads on a rate limit or a second recoverable failure.
 If the requested shelf has no usable matches after a failure, it reports the
 error rather than showing an empty shelf. Cancellation and access denials
@@ -892,9 +896,11 @@ server addresses, credentials, media IDs/titles or response bodies.
   resolution supplies the native image and its live composition. Artwork,
   video, scrim and metadata use the public image overlay surface with its shared
   outer clip; do not add individual image/video clips or rasterize live video.
-  Featured disables the ordinary overlay's additional rounded clip so its
-  scrim covers bright backing artwork through the corners throughout focus
-  transitions. The native image surface alone supplies the outer silhouette.
+  Featured and Upcoming disable the ordinary overlay's permanent rounded clip
+  so their scrim covers bright backing artwork through the corners at rest.
+  On legacy tvOS 26 the lifted live overlay extends past the rounded image;
+  the shared native poster rounds that moving overlay until defocus completes.
+  Other devices keep the native image surface as the sole outer silhouette.
   The TV scrim extends 40pt beyond each edge without moving its fade stops or
   changing the image, video and metadata layout. This covers oversized
   aspect-fill pixels during native settling; the live composition must not

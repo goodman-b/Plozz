@@ -59,6 +59,35 @@ updates with their selection phase, extraction-output identity, and native
 rendering suppression. This distinguishes missing delivery from cues that
 arrived and were subsequently cleared without logging production captions.
 
+## Muted tvOS stream timing probe
+
+On an authorized TV, install the Debug `PlozzFocusHost` from `PlozzTVProbeTests`,
+not the shipping app. Supply a credential-free HTTP range URL for a movie
+longer than 21 minutes with an embedded, non-forced subtitle track and dialogue
+around 10:00 and 20:00. Keep authentication on a temporary, TV-restricted
+relay and close it after the run. Never put server credentials in launch arguments.
+
+```sh
+DEVICECTL_CHILD_PLOZZ_SYNC_STREAM="$RELAY_URL" xcrun devicectl device process launch \
+  --device "$TV_ID" --console --terminate-existing --timeout 145 \
+  com.thatcube.Plozz.FocusHost --stream-sync-probe
+```
+
+Capture `SYNC` lines only. Stop the console after `SYNC finished` or `SYNC failed`.
+The probe plays muted from 10:00, seeks to 20:00 after 35 seconds and stops at
+65 seconds including seek time. Compare the same source unshaped and with
+120 ms per request, a shared 34 Mbps cap and delivery suspended from seconds
+5–24 after `SYNC selected`. Check for a stationary playhead and subsequent
+progress rather than assuming a network pause exhausted the buffer.
+
+Compare cue starts and ends with the subtitle layer's downsampled alpha pixel
+count. A change at a fixed playhead can reveal an old bitmap replaced after a
+seek. Sampling roughly every 40 ms can miss short flashes; it does not capture
+the final HDMI image. `frameMS` measures decoded video relative to the native
+item clock when available, and `muxMS` is the producer's audio restart gap.
+Neither measures audible lip sync. This direct-stream test bypasses provider
+negotiation, watch reporting and server transcoding.
+
 ## Live Emby transcoding
 
 The Emby cases in `ServerLiveTranscodingTests` in the iOS presentation suite are
@@ -513,6 +542,9 @@ Shared production changes invalidate every consumer. Unknown paths, configuratio
 and tooling are conservatively shared inputs; ordinary documentation and the
 completed localization snapshot do not invalidate compilation. Documentation
 explicitly consumed as a target resource still does.
+An unrelated XcodeGen template (for example, a UI probe) does not block
+validation. If a selected scheme reaches an unexpanded target, scoping fails
+rather than reusing evidence with unknown dependencies.
 Run whole-tree architecture and test-hygiene guards on every invocation,
 including when package-test evidence is reused.
 
@@ -638,9 +670,9 @@ bundle finishes — unlike the final `** TEST FAILED **` banner, which is
 block-buffered and often only reaches the log once the process is killed. Once
 every expected bundle has reported, the script
 waits `PLOZZ_VERDICT_GRACE` (default 6s, polled every `PLOZZ_POLL_SECS`=2s) for a
-clean exit, then checks for a finalized `xcresult` before reaping teardown. A
-from-clean retry is now only attempted when the run produced **no** results at
-all — the case it was actually meant for.
+clean exit, then checks for a finalized `xcresult` before reaping teardown.
+A watchdog timeout fails the run without wiping DerivedData or retrying a
+cold build. The separate retry for completed, failing suites is unchanged.
 
 The poll interval matters as much as the grace: at the original 10s granularity a
 20s grace could take 30s to fire, so every *green* run paid up to half a minute
@@ -905,6 +937,17 @@ excerpt of the [Blender Foundation trailer](https://download.blender.org/peach/t
 in the test host's `Documents/player-capture.mp4` and add `--capture-open-movie`
 to `--video`. Omit `--live-player` for the main player. Credit the film and
 its [CC BY 3.0 license](https://creativecommons.org/licenses/by/3.0/) with the captures.
+
+For tabletop playback, select Partially Open in Device Hub and rotate the
+inner display to portrait. Use `--player-layout-fixture --tabletop-player`
+with `--capture-open-movie` for a muted widescreen excerpt or without it for
+the bundled 4:3 clip. Capture `--display=3`. Check both with controls hidden
+and revealed, then unfold to verify the original fullscreen layout returns.
+For a standalone movie, set `PLOZZ_SHOTS_FILM_METADATA` to the simulator path
+of a JSON-encoded `MediaItem` alongside the capture. The player uses its
+movie details and cast, and reads chapter markers from the excerpt. Add
+`--capture-movie-info` to start with the Info panel open. Leave
+the variable unset for the synthetic episode and playlist controls.
 
 The `PlozziOSPresentationTests` scheme supplies a separate iOS app scene for
 native Form/picker and sheet rendering. Run it on an explicitly owned iOS

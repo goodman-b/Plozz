@@ -88,6 +88,9 @@ public struct LiveTVPrototypeView<PlayerContent: View>: View {
     @State private var sourceApplicationFailed = false
     @State private var reloadRequest = 0
     @State private var hasBeenActive = false
+    #if os(tvOS)
+    @Environment(\.plozzPrefersFlatCompositing) private var legacyTV
+    #endif
     @State private var pendingServerRefresh = false
     @State private var sheet: PrototypeSheet?
     @State private var isPortraitCanvas = false
@@ -1113,8 +1116,24 @@ public struct LiveTVPrototypeView<PlayerContent: View>: View {
         }
     }
 
-    private var loadingContent: some View {
+    @ViewBuilder private var catalogPresentation: some View {
+        #if os(tvOS)
+        // Preload the lineup without laying out the hidden guide during Home entry.
+        // The load stays on the same host, and a visited guide retains its scroll position.
+        ZStack {
+            if isActive || hasBeenActive || !legacyTV {
+                presentedContent
+            } else {
+                Color.clear
+            }
+        }
+        #else
         presentedContent
+        #endif
+    }
+
+    private var loadingContent: some View {
+        catalogPresentation
         .onChange(of: isInitialCatalogLoading, initial: true) { _, loading in
             recordSourceDiagnostics(.guideState)
             HandoffDiagnostics.emit("LIVE_TV event=guideLoading loading=\(loading) channels=\(model.channels.count)")
@@ -1195,7 +1214,8 @@ public struct LiveTVPrototypeView<PlayerContent: View>: View {
             assertionFailure("Unexpected preview timer failure: \(error)")
             return
         }
-        guard !Task.isCancelled, !needsPreviewChoice, homeModel?.pendingRequest == nil else { return }
+        guard !Task.isCancelled, !needsPreviewChoice, homeModel?.pendingRequest == nil,
+              homeModel?.spokenRequest == nil else { return }
         if await playback.preparePreview(request) {
             let elapsed = request.focusedAt.duration(to: ContinuousClock.now).components
             let milliseconds = Double(elapsed.seconds) * 1_000 + Double(elapsed.attoseconds) / 1e15
@@ -1221,6 +1241,10 @@ public struct LiveTVPrototypeView<PlayerContent: View>: View {
             handleHomeSelection()
         }
         .onChange(of: needsPreviewChoice) { _, _ in handleHomeSelection() }
+        .task(id: spokenSelectionID) {
+            if let id = spokenSelectionID { await handleSpokenSelection(id) }
+        }
+        .onChange(of: homeModel?.spokenRequest?.id) { _, _ in updatePreviewAvailability() }
     }
 
     private var portableStateObservedContent: some View {
@@ -1292,14 +1316,12 @@ public struct LiveTVPrototypeView<PlayerContent: View>: View {
 
     private var playbackObservedContent: some View {
         playerStateObservedContent
-        #if os(iOS)
         .onReceive(NotificationCenter.default.publisher(for: HomeViewPlaybackHandoff.requested)) { notification in
             guard let handoff = notification.object as? HomeViewPlaybackHandoff else { return }
             relinquishPlayback()
             handoff.retainCleanup(playback.preparation.pendingCleanup())
             handoff.retainCleanup(multiview.pendingCleanup())
         }
-        #endif
         .onChange(of: sources?.mutationRevision) { _, _ in
             guard applySourceConfiguration() else { return }
             loadedRequest = nil
@@ -1748,6 +1770,45 @@ public struct LiveTVPrototypeView<PlayerContent: View>: View {
             model: model, imports: imports, profileID: profileID, authorization: authorization,
             serverAuthorizationID: homeAuthorizationID, serverProvider: serverProviderResolver
         ))
+    }
+
+    private var spokenSelectionID: UUID? {
+        guard let request = homeModel?.spokenRequest, isActive, scenePhase == .active,
+              loadedRequest == reloadRequest, !needsPreviewChoice, sheet == nil else { return nil }
+        return request.id
+    }
+
+    private func handleSpokenSelection(_ id: UUID) async {
+        guard let homeModel, let request = homeModel.spokenRequest, request.id == id else { return }
+        do {
+            func authorized() throws -> LiveTVSourceAuthorization {
+                try Task.checkCancellation()
+                guard spokenSelectionID == id, request.authorization == serverAuthorizationID,
+                      homeModel.profileID == profileID, isProfileAuthorized(), activity.acceptsInteraction,
+                      allowsPlayback, !sourceApplicationFailed, !multiview.isEnabled, multiviewSelection == nil,
+                      model.preferencesIssue == nil, let configuration = sources?.configuration,
+                      let authorization = try? sourceAuthority.authorization(configuration: configuration),
+                      authorization.identity == appliedSourceAuthorizationID else { throw AppError.accessRestricted }
+                return authorization
+            }
+            let access = try authorized()
+            let revision = model.catalogRevision
+            let choices = HomeLiveTVCatalogProjection.spokenChannels(
+                name: request.name, source: request.source, model: model, imports: imports, profileID: profileID,
+                authorization: access, serverAuthorizationID: serverAuthorizationID, serverProvider: serverProviderResolver
+            )
+            let selection = try await SpokenMedia.chooseMatch(choices, choose: request.choose) {
+                "\($0.displayNumber) · \($0.name) · \($0.sourceName)"
+            }
+            let current = try authorized()
+            guard revision == model.catalogRevision, HomeLiveTVCatalogProjection.accepts(
+                selection.route, model: model, imports: imports, profileID: profileID, authorization: current,
+                serverAuthorizationID: serverAuthorizationID, serverProvider: serverProviderResolver
+            ) else { throw AppError.accessRestricted }
+            try request.beforeTune()
+            tune(selection.route.channelID, fromGuide: false)
+            homeModel.finishChannel(id)
+        } catch { homeModel.finishChannel(id, error: error) }
     }
 
     private func handleHomeSelection() {
@@ -2343,7 +2404,7 @@ public struct LiveTVPrototypeView<PlayerContent: View>: View {
         preview.setBrowsingActive(
             activity.acceptsInteraction && playback.canAutoPreview
                 && sheet == nil && !needsPreviewChoice && !controlsActive && canFollowFocus && !multiview.isEnabled
-                && homeModel?.pendingRequest == nil
+                && homeModel?.pendingRequest == nil && homeModel?.spokenRequest == nil
         )
     }
 

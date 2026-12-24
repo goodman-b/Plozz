@@ -163,6 +163,20 @@ public struct PlayerMoreMenuActions {
     public init() {}
 }
 
+struct VolumeBoostMenuState: Equatable {
+    let trackID: Int?
+    let replacesSpatialAudio: Bool
+    let level: PlayerVolumeBoost
+
+    @MainActor
+    init?(_ model: PlayerControlsModel) {
+        guard model.engineCapabilities.contains(.volumeBoost) else { return nil }
+        trackID = model.audioOptions.first(where: \.isSelected)?.id
+        replacesSpatialAudio = model.engineCapabilities.contains(.surroundVolumeBoost)
+        level = model.volumeBoost
+    }
+}
+
 @MainActor
 public enum PlayerMoreMenu {
     public static let speedPresets: [Double] = [0.5, 0.75, 1, 1.25, 1.5, 2]
@@ -243,18 +257,16 @@ public enum PlayerMoreMenu {
                 locale: locale, onSelect: actions.selectAudio, onSetDialogueEnhancement: actions.setDialogueEnhancement
             )
             var audio = menu.children
-            if model.engineCapabilities.contains(.volumeBoost) {
-                let surround = model.engineCapabilities.contains(.surroundVolumeBoost)
-                let track = model.audioOptions.first(where: \.isSelected)?.id
+            if let state = VolumeBoostMenuState(model) {
                 let choices = PlayerVolumeBoost.allCases.map { boost in
                     let title = boost == .off ? localized("Off")
                         : (Double(boost.rawValue) / 100).formatted(.percent.locale(locale))
                     return UIAction(title: title, identifier: .init("player.boost.\(boost.rawValue)"),
-                                    attributes: .keepsMenuPresented, state: model.volumeBoost == boost ? .on : .off) { _ in
-                        guard actions.isCurrent(), model.audioOptions.first(where: \.isSelected)?.id == track,
-                              model.engineCapabilities.contains(.volumeBoost),
-                              model.engineCapabilities.contains(.surroundVolumeBoost) == surround else { return }
-                        actions.setVolumeBoost(boost, surround)
+                                    attributes: .keepsMenuPresented, state: state.level == boost ? .on : .off) { _ in
+                        guard actions.isCurrent(), let current = VolumeBoostMenuState(model),
+                              current.trackID == state.trackID,
+                              current.replacesSpatialAudio == state.replacesSpatialAudio else { return }
+                        actions.setVolumeBoost(boost, state.replacesSpatialAudio)
                     }
                 }
                 // UIKit's singleSelection would check a requested level before audio takes over.
@@ -323,7 +335,7 @@ public enum PlayerMoreMenu {
         }
         if let quality = availability.quality {
             let support = availability.qualitySupport
-            var presets = StreamingQuality.allCases.filter { support.validationMessage(for: $0) == nil }
+            var presets = support.supportedPresets
             if !presets.contains(quality) { presets.append(quality) }
             let choices = presets.map { preset in
                 UIAction(title: localized(preset.title),
@@ -471,6 +483,7 @@ public enum PlayerMoreMenu {
 }
 
 public struct PlayerMoreMenuButton: View {
+    @Environment(\.playerTabletopControls) private var tabletop
     public let model: PlayerControlsModel
     public let availability: PlayerMoreMenuAvailability
     public let presentation: PlayerMenuPresentation
@@ -504,7 +517,7 @@ public struct PlayerMoreMenuButton: View {
                 (actions.cinema?.watchlistAction != nil || actions.cinema?.canRequest == true)) {
                 PlayerGlassControlGroup { controls(sections, separateTracks: separateTracks) }
                     .background(alignment: .topTrailing) {
-                        if separateTracks, sections.contains(where: { $0.kind == nil }) {
+                        if !tabletop, separateTracks, sections.contains(where: { $0.kind == nil }) {
                             // Keep the native menu's origin outside the glass capsule so
                             // UIKit doesn't expand the menu over the whole control row.
                             PlayerOverflowSurface(origin: overflowOrigin)
@@ -524,7 +537,7 @@ public struct PlayerMoreMenuButton: View {
     }
 
     private func controls(_ sections: [PlayerMenuSection], separateTracks: Bool) -> some View {
-        HStack(spacing: 0) {
+        HStack(spacing: tabletop ? 8 : 0) {
             if layout == .consolidated {
                 PlayerNativeSectionMenu(
                     model: model, availability: availability, presentation: presentation, section: nil,
@@ -540,7 +553,7 @@ public struct PlayerMoreMenuButton: View {
                 if sections.contains(where: { $0.kind == nil }) {
                     PlayerNativeSectionMenu(
                         model: model, availability: availability, presentation: presentation, section: nil,
-                        settingsOnly: true, overflowOrigin: separateTracks ? overflowOrigin : nil,
+                        settingsOnly: true, overflowOrigin: separateTracks && !tabletop ? overflowOrigin : nil,
                         identifier: identifier("settings"), actions: actions
                     )
                 }
@@ -569,6 +582,7 @@ private struct PlayerNativeSectionMenu: View {
     let actions: PlayerMoreMenuActions
     @Environment(\.locale) private var locale
     @Environment(\.mediaRequestAnchor) private var requestAnchor
+    @Environment(\.playerTabletopControls) private var tabletop
 
     var body: some View {
         let kind = section?.kind ?? (settingsOnly ? .settings : .playbackOptions)
@@ -605,9 +619,11 @@ private struct PlayerNativeSectionMenu: View {
         .anchorOverflow(at: overflowOrigin)
         .refreshingOptions(
             circadian: section == nil ? model.circadian?.settings : nil,
-            audio: kind == .audio || kind == .playbackOptions ? model.audioEffects : nil
+            audio: kind == .audio || kind == .playbackOptions ? model : nil
         )
-        .frame(width: 44, height: 44)
+        .frame(width: tabletop ? 64 : 44, height: tabletop ? 54 : 44)
+        .tabletopPressBounds(cornerRadius: 14, enabled: tabletop)
+        .id(tabletop)
         .id(presentation.generation)
     }
 }

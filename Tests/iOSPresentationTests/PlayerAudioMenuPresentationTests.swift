@@ -1,6 +1,7 @@
 #if os(iOS)
 import AVFoundation
 import CoreModels
+import FeatureLiveTVCore
 import Observation
 import SwiftUI
 import UIKit
@@ -122,6 +123,39 @@ final class PlayerAudioMenuPresentationTests: XCTestCase {
         interaction.dismissMenu()
         try await waitUntil { button.presentedMenu == nil }
         XCTAssertEqual(state.presentations, [true, false, true, false])
+    }
+
+    func testExternalLiveDisplaySurvivesBackgroundUntilUnplugged() async {
+        let engine = AudioMenuLiveEngine()
+        let model = LiveChannelPlayerModel(engine: engine, streamURL: URL(string: "https://fixture.invalid/live.m3u8")!)
+        defer { model.stop() }
+        var transitions: [Bool] = []
+        model.onExternalContinuationChanged = { transitions.append($0) }
+        func backgroundActivity() -> LiveTVPlaybackActivity {
+            LiveTVPlaybackActivity(
+                isDestinationActive: true, isSceneActive: false, isInBackground: true,
+                isAuthorized: true, allowsPlayback: true, hasAuthorizedExternalPresentation: transitions.last == true
+            )
+        }
+        await model.start()
+        model.setExternalDisplayActive(true)
+        let keepAwake = UIDevice.current.userInterfaceIdiom == .pad
+        model.refreshFromEngine()
+        XCTAssertEqual(UIApplication.shared.isIdleTimerDisabled, keepAwake)
+        XCTAssertTrue(backgroundActivity().isPlaybackActive)
+        XCTAssertFalse(model.continuesExternally, "The scene still needs the Live TV picture surface")
+        model.handleScenePhase(.inactive)
+        XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled)
+        model.handleScenePhase(.active)
+        XCTAssertEqual(UIApplication.shared.isIdleTimerDisabled, keepAwake)
+        model.handleScenePhase(.background)
+        XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled)
+        XCTAssertFalse(engine.isPaused)
+        XCTAssertEqual(engine.stopCount, 0)
+        model.setExternalDisplayActive(false)
+        XCTAssertFalse(backgroundActivity().isPlaybackActive)
+        XCTAssertEqual(transitions, [true, false])
+        XCTAssertEqual(engine.stopCount, 1)
     }
 
     func testLiveVideoWaitsForAutomaticPiPButStopsWhenTheWindowCloses() async {

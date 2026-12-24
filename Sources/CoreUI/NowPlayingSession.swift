@@ -1,5 +1,6 @@
 #if canImport(MediaPlayer)
 import Foundation
+import CoreModels
 import MediaPlayer
 import AVFoundation
 #if canImport(UIKit)
@@ -12,8 +13,36 @@ public enum NowPlayingCommand: Equatable, Sendable {
     case skip(TimeInterval)
 }
 
+/// A live tuner owns its controls outside MPNowPlayingSession. Give only
+/// the audible, watched pane first refusal before touching a suspended queue.
+@MainActor
+package final class LiveVoiceCommand {
+    package enum Action {
+        case control(SpokenPlaybackCommand), seek(TimeInterval), volume(Int)
+    }
+    package static let requested = Notification.Name("com.plozz.liveVoiceCommand")
+    private let action: Action
+    private var result: Result<Void, Error>?
+
+    private init(_ action: Action) { self.action = action }
+
+    package static func send(_ action: Action) throws -> Bool {
+        let command = LiveVoiceCommand(action)
+        NotificationCenter.default.post(name: requested, object: command)
+        guard let result = command.result else { return false }
+        try result.get()
+        return true
+    }
+
+    package func handle(_ perform: (Action) throws -> Void) {
+        guard result == nil else { return }
+        result = Result { try perform(action) }
+    }
+}
+
 public struct NowPlayingTransport: Equatable, Sendable {
     public var canPlay: Bool
+    public var canPause: Bool
     public var canSeek: Bool
     public var hasNext: Bool
     public var hasPrevious: Bool
@@ -22,6 +51,7 @@ public struct NowPlayingTransport: Equatable, Sendable {
 
     public init(
         canPlay: Bool = true,
+        canPause: Bool = true,
         canSeek: Bool = false,
         hasNext: Bool = false,
         hasPrevious: Bool = false,
@@ -29,6 +59,7 @@ public struct NowPlayingTransport: Equatable, Sendable {
         skipForward: TimeInterval? = nil
     ) {
         self.canPlay = canPlay
+        self.canPause = canPause
         self.canSeek = canSeek
         self.hasNext = hasNext
         self.hasPrevious = hasPrevious
@@ -63,6 +94,8 @@ public final class NowPlayingSession: NowPlayingPublishing {
     private var activation = UUID()
     private var onCommand: (@MainActor (NowPlayingCommand) -> Void)?
     private var onResigned: (@MainActor () -> Void)?
+    private var transport: NowPlayingTransport?
+    private weak var boundPlayer: AVPlayer?
 
     public convenience init() {
         self.init(ownership: .shared, backend: MediaPlayerNowPlayingBackend())
@@ -74,10 +107,44 @@ public final class NowPlayingSession: NowPlayingPublishing {
     }
 
     public var isActive: Bool { ownership.ownerID == id }
+    package static var hasOwner: Bool { NowPlayingOwnership.shared.owner != nil }
 
     public func bind(player: AVPlayer?) {
         guard isActive else { return }
+        boundPlayer = player
         backend.bind(player: player)
+    }
+
+    /// Use the same owner and advertised capabilities as Control Center.
+    package static func skip(forward: Bool) throws {
+        guard let transport = NowPlayingOwnership.shared.owner?.transport,
+              let interval = forward ? transport.skipForward : transport.skipBackward else { throw AppError.accessRestricted }
+        try perform(.skip(forward ? interval : -interval))
+    }
+
+    package static func perform(_ command: NowPlayingCommand) throws {
+        guard let owner = NowPlayingOwnership.shared.owner, owner.isActive,
+              let handle = owner.onCommand, let transport = owner.transport else { throw AppError.accessRestricted }
+        switch command {
+        case .play, .togglePlayPause: guard transport.canPlay else { throw AppError.accessRestricted }
+        case .nextTrack: guard transport.hasNext else { throw AppError.notFound }
+        case .previousTrack: guard transport.hasPrevious else { throw AppError.notFound }
+        case .seek(let time):
+            guard transport.canSeek, time.isFinite, time >= 0 else { throw AppError.accessRestricted }
+        case .skip(let seconds):
+            guard transport.canSeek, seconds.isFinite else { throw AppError.accessRestricted }
+        case .pause:
+            // A spoken Pause is explicit, even if the remote button is a toggle.
+            guard transport.canPause else { return }
+        case .stop: break
+        }
+        handle(command)
+    }
+
+    package static func setPlaybackVolume(_ percent: Int) throws {
+        guard (0...100).contains(percent), let owner = NowPlayingOwnership.shared.owner,
+              owner.isActive, let player = owner.boundPlayer else { throw AppError.accessRestricted }
+        player.volume = Float(percent) / 100
     }
 
     public func activate(
@@ -107,6 +174,7 @@ public final class NowPlayingSession: NowPlayingPublishing {
         transport: NowPlayingTransport
     ) {
         guard isActive else { return }
+        self.transport = transport
         backend.publish(info, state: state, transport: transport)
     }
 
@@ -120,6 +188,8 @@ public final class NowPlayingSession: NowPlayingPublishing {
         }
         onCommand = nil
         onResigned = nil
+        transport = nil
+        boundPlayer = nil
     }
 
     private func resign() {
@@ -247,7 +317,7 @@ private final class MediaPlayerNowPlayingBackend: NowPlayingBackend {
         transport: NowPlayingTransport
     ) {
         commands.playCommand.isEnabled = transport.canPlay
-        commands.pauseCommand.isEnabled = true
+        commands.pauseCommand.isEnabled = transport.canPause
         commands.togglePlayPauseCommand.isEnabled = transport.canPlay
         commands.stopCommand.isEnabled = true
         commands.nextTrackCommand.isEnabled = transport.hasNext

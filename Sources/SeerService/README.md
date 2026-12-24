@@ -1,8 +1,16 @@
 # Seerr connections
 
 `SeerService` owns the active profile's saved connections, selected browsing
-server, request destination, and credential lifecycle. Both app shells use the
-same `SeerConnectionsView` and authentication implementation.
+server, request destination, and credential lifecycle. Apple TV and mobile use
+`SeerConnectionsView`. The [native Mac app](../AppShellMac/README.md) uses
+`MacSeerSettings` and `MacSeerSignIn` with the same authentication, permission
+checks, request choices and profile-bound storage. Mac starts server discovery
+when the user opens setup and retires the service when the viewer changes.
+
+`CinemaPreviewActionModel` is shared by the Mac, mobile and TV players. Only
+the movie advertised by a verified trailer can supply an action. The model
+rechecks identity, ownership and request availability; the active player owns
+the presentation and pauses while a request needs a decision.
 
 ## Sign-in
 
@@ -231,6 +239,14 @@ into eligible existing profile ledgers before reloading the active service;
 configured profiles and intentional disconnects remain untouched.
 Older peers cannot read the new profile-bound field and require
 manual Seerr setup; exporting a household-wide key would expand authorization.
+
+With iCloud Sync enabled, iPhone, iPad, Apple TV and Mac share API-key
+connections through a separate encrypted CloudKit zone and sealed local ledger.
+The source device must run a version with this channel and approve the sign-ins
+for its iCloud account. A matching non-Kids profile can restore a connection;
+key rotations and disconnects follow unchanged synced copies, not local edits.
+Cookie sessions stay on the device. iOS still reads older iCloud Keychain
+items, but no longer publishes Seerr credentials through that parallel path.
 
 Core regressions live in `Tests/SeerServiceTests/SeerAccountConnectionsTests.swift`;
 mobile layout and presentation coverage lives in

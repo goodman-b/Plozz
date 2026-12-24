@@ -1,5 +1,14 @@
 # CoreUI
 
+`SharedRendering` owns the portable theme palette, gradient mesh, swatches,
+hero scrim and fade curves, landscape detail height, technical format badges,
+onboarding mark, sign-in code countdown, profile lock and avatar copy,
+Home Live TV card layout, Continue Watching presentation
+preferences, media chrome, resume progress capsule, library collage composition
+title and crew facts (`MediaDetailFact`), and the `MediaRailLayout` /
+`DesktopMediaRailLayout` sizing rules. CoreUI keeps the public
+theme names, platform-specific gradient composition and dialog ownership.
+
 `SettingsAdjustmentFocusScope` optionally reports `onEditingEnded(cancelled:)`.
 Arrow release commits an adjustment; focus loss, disappearance, app deactivation
 and recognizer cancellation discard pending input. Swipes default to one step;
@@ -51,8 +60,10 @@ bordered button/menu padding differences. Profile photos have a two-point surrou
 items may use their 48-point size based on the actual toolbar orientation,
 not the OS version; horizontal headers remain 44 points.
 Home places its horizontal mute/profile group inside one native toolbar item,
-so toolbar item padding cannot change the shared action gap. Native vertical
-toolbar placement and iPad tab/sidebar integration stay with the system.
+so toolbar item padding cannot change the shared action gap. Apply
+`plozziOSPageActions()` to companion toolbar items and groups so custom menu
+labels prefer the same vertical rail as the pinned profile. The system owns
+rail placement and iPad tab/sidebar integration.
 
 `HomeEditCardSurfaces` shares one page-aligned texture of Home's artwork gradient
 across the editor. `homeEditCardSurface()` uses it for an opaque card, so text
@@ -61,6 +72,10 @@ and artwork never show through the lifted row. Gradient Off uses the raised fill
 `HomeRowPreviewView` renders the actual Home rail presentation, not a separately
 scaled card sample. TV uses `MediaRowView`; mobile Home and the preview share
 `PlozziOSHomeRailLayout`, `PlozziOSMediaSection` and `PlozziOSMediaRailScroll`.
+Edit Home chooses the column count at Home's width, then fits the artwork and
+quarter-poster peek inside the narrower card so padding never drops a column.
+On phones with a trailing vertical toolbar, Home measures through to the screen
+edge behind the toolbar, while editor cards end before it.
 Featured Home rows and previews share `FeaturedMediaRowPresentation` and
 `FeaturedCardControl`, while HeroUI retains trailer ownership. Preview routing,
 playback and context actions are inert without disabling/dimming the cards;
@@ -368,8 +383,8 @@ not a parallel menu design. `WatchlistBrowseControls` composes them for inline
 surfaces. On iPhone and iPad, Watchlist, library grids, and Home row browsers
 place their supported sort/filter actions in the trailing navigation toolbar,
 outside the scrolling content. Library content-mode tabs remain in the page;
-unsupported query actions stay hidden. Mobile filter icons fill when filters
-are active, including in icon-only toolbars.
+unsupported query actions stay hidden. Filter buttons use the plain three-line
+symbol with or without active filters, including in icon-only toolbars.
 Callers retain their query behavior and accessibility identifiers.
 Sort and filter buttons show their icon and current choice, without `Sort:` or
 `Filter:` prefixes. An unfiltered button shows `All`; compound filters keep their
@@ -502,6 +517,8 @@ does not advance in inactive scenes, and fires immediately with Reduce Motion.
 The shell may retain the launch presentation for that intro without delaying
 startup work. Longer loading keeps the existing eight-second expression loop.
 
+`SharedRendering` owns the poster loading surface, missing-art placeholder,
+reveal duration, and width-based placeholder counts used by TV, mobile and Mac.
 Loading placeholders share `shimmering()`. Its static gradient band is rasterized
 before the animated translation, avoiding repeated gradient work without
 rasterizing the placeholder content or changing the sweep, masking, or intensity.
@@ -523,6 +540,12 @@ cost from loaded cards and network/provider work.
 Loading jokes wait 11 seconds before appearing by default, then retain their
 5.5-second cadence. `LoadingMessagesView` and the model share the sequencer's
 default delay; individual callers can still supply an explicit grace period.
+
+`SharedRendering` owns the portable Continue Watching artwork geometry,
+reflections, logo contrast, caption formatting, scrim, playback pill and
+download badge. CoreUI keeps UIKit image preparation and the metrics-driven
+`ResumeChipOverlay`; native macOS uses the same rendering primitives in Home,
+the player and Settings previews.
 
 Continue Watching's profile-scoped Playback details choice applies to Artwork + logo,
 Thumbnail, and Poster, on Home and library rows.
@@ -900,8 +923,9 @@ Density, Dynamic Type, and the minimum height follow the same shared metric.
   theme-color pairing does not replace native geometry, material or interaction.
   Playback uses `PlayerControlButton` for icon-only transport actions. Multiview
   keeps visible title-and-icon labels and uses the same `playerGlassButton`
-  treatment, including native menus. Only the existing reduced-transparency
-  playback path draws the shared frosted fallback.
+  treatment, including native menus. Legacy TV player controls share the
+  timeline's flat resting fill. With Liquid Glass off, the same shapes use
+  opaque gray instead of sampling the video.
   Mobile video chrome uses untinted clear Liquid Glass with white symbols and
   progress in both appearances; `playerControlForeground`/`playerControlTint`
   keep SwiftUI and UIKit controls consistent without overriding menu appearance.
@@ -938,6 +962,11 @@ Density, Dynamic Type, and the minimum height follow the same shared metric.
   Width/height ceilings preserve aspect ratio and available screen space. The
   local `HeroLogoSizePreview` uses the same sizing math and shared illustrated
   scenery; adjustments do not change logo cache keys or prepare another bitmap.
+- **Rating marks** — Headers and detail tiles use `RatingSourceMark` with the
+  shared rating catalog. The [MDBList tracker icon](https://mdblist.com/static/android-chrome-512x512.png)
+  identifies the main score, not the separate MDBList Average. The circular
+  [Metacritic mark](https://www.metacritic.com/) sits beside the score so the
+  number appears only once. Both marks belong to their respective owners.
 - **Hero text size** — Home, Detail Page, and TV Showcase/Recommended scale text independently
   of artwork. `metadataTextScale` scales badge fonts, icons, borders, and spacing
   together without changing `mediaBadgeScale`'s existing compact-format styling.
@@ -1205,7 +1234,7 @@ Density, Dynamic Type, and the minimum height follow the same shared metric.
   continuous synopsis, including blurred captions. Provider metadata and
   expanded synopsis formatting remain unchanged; protected prose stays absent
   from presentation accessibility and debug output.
-- **QR images** — `QRCodeView` renders on a worker actor, including Core Image
+- **QR images** — `QRCodeView` from `SharedRendering` renders on a worker actor, including Core Image
   initialization. Settings, account authorization and device pairing share it.
   Payload/correction/mask changes replace the request; cancelled work cannot
   publish an old code. Theme tint is applied to a transparent mask without
@@ -1219,6 +1248,10 @@ Density, Dynamic Type, and the minimum height follow the same shared metric.
   It respects Reduce Motion when revealing a new selection and re-reveals after
   viewport, text-size, or option changes. Callers supply localized or verbatim
   labels and page keylines; native app tabs and tvOS focus controls are separate.
+  `SharedRendering.SeriesSeasonPicker` uses the same tabs on mobile and Mac.
+  The default scrolls horizontally. Menu always shows the current season with
+  a checked menu; Adaptive switches when the full row at selected weight no
+  longer fits. The single-season adaptive layout stays a tab.
 - **Container covers** — collection, playlist, and folder cards accept landscape
   and square primary covers on mobile and tvOS. Collection covers fill the shared
   card footprint proportionally, cropping excess artwork rather than leaving gaps.
@@ -1471,9 +1504,10 @@ Density, Dynamic Type, and the minimum height follow the same shared metric.
   with the existing spoiler-safe title inside the slot if captions are hidden. Loaded art remains
   label-free, visible captions are not duplicated, and loading/failure never
   changes card height. Spoiler blur applies to images, not fallback names.
-  The mobile series episode rail and Episode Info use `EpisodeArtworkSource`.
+  Episode cards, Episode Info and Up Next use `EpisodeArtworkSource`.
   Blur obscures an unstarted episode's still; Placeholder Art selects only show
-  artwork or a neutral placeholder, even after the real still was cached.
+  artwork or a neutral placeholder. Both the initial candidates and asynchronous
+  fallback reject resized copies of the episode still, even if already cached.
   In-progress episodes keep their still, but their title and synopsis remain
   protected until watched. Hiding ratings is a separate profile preference.
 - **Content state** — `ContentStateView` renders the `LoadState`
@@ -1498,6 +1532,8 @@ Density, Dynamic Type, and the minimum height follow the same shared metric.
 - **Cast & metadata cards** — `CastRowView` and friends, used by Home /
   detail. Family guidance uses the Common Sense circle/check artwork, with a
   palette-selected light/dark variant shared by the inline age and guidance panel.
+  SharedRendering owns the mark, reader state, pages and review content for
+  TV, mobile and Mac; each platform keeps its native navigation and reading controls.
   The inline mark retains its original 32 points on TV and 24 Dynamic Type-scaled
   points on mobile. TV uses a 1-point optical overlap of the transparent insets,
   keeping the visible mark close to its age; mobile retains its
@@ -1719,9 +1755,14 @@ Density, Dynamic Type, and the minimum height follow the same shared metric.
   `focusedFrameGuide` stays put as the image tilts and cuts a hard edge into
   the shadow. Legacy tvOS 26 action buttons request a native capsule;
   explicit icon circles and card shapes stay distinct.
-  While ordinary artwork loads, the image view stretches one shared dark-gray
-  pixel to the card bounds instead of rasterizing a placeholder at each layout size. Transparent
-  sources receive the same dark backing as missing artwork.
+  While artwork loads, the image view stretches one shared dark-gray pixel
+  instead of rasterizing a placeholder at each layout size. On legacy tvOS 26
+  only the lifted card substitutes a cached rounded fill for that pixel. This
+  covers missing artwork and “See all” without special cases in individual rows.
+  Browse can show a decoded preview while its composite is pending at rest,
+  but must not lift the unrounded preview on legacy tvOS 26. Doing so can
+  leave the finished artwork zoomed in and cut off its count tile.
+  Transparent sources receive the same dark backing as missing artwork.
   Native loading cards bake their neutral fill into that same artwork plane.
   Only the spinner belongs on the nearer overlay plane; a full rounded fill
   there scales independently and exposes the underlying image as an extra rim.
@@ -1732,11 +1773,12 @@ Density, Dynamic Type, and the minimum height follow the same shared metric.
   viewport so it does not drift outside the image.
   Async logos, focus-reactive progress and animated content remain live in
   `overlayContentView`; ordinary poster edge backgrounds and full-card legibility
-  washes do not. Featured cards instead host their complete live composition on
-  that surface without rasterization or a second overlay corner clip. Native
-  artwork clipping owns their complete outer edge; clipping the overlay again
-  exposes bright backing pixels at the antialiased corners, including after
-  defocus. The Featured scrim extends 40pt beyond each layout edge to keep
+  washes do not. Featured and Upcoming cards host their complete live composition
+  on that surface without rasterization. On legacy tvOS 26 the nearer plane
+  projects beyond the artwork's alpha, so the live host itself rounds its corners
+  during lift and until defocus completes. At rest, only the native image clips:
+  a second clip exposes bright backing pixels at the antialiased corners.
+  The Featured scrim extends 40pt beyond each layout edge to keep
   aspect-fill pixels shaded while the native projection settles. Its stops
   remain anchored to the original artwork height, and artwork, video and
   metadata keep their original layout. Do not clip this overscan back to the

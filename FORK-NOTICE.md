@@ -5,7 +5,7 @@
 The companion engine fork (`goodman-b/AetherEngine`, branch `atmos-activator-all-beds`) is
 **retired as of the 2026-11-16 upstream sync**: both of its substantive commits (the activator
 fix, cherry-picked as `66352e32`, and the manifest trait flip) are upstream in the current pin
-`ffd6f631` (the 7.84.0 release line), so the engine is a plain upstream URL dependency
+`9573780a1f778f9bf2de12c8b85cd6301db38235` (the 7.84.0 release line), so the engine is a plain upstream URL dependency
 again.
 
 ## What this branch changes
@@ -25,7 +25,7 @@ if #available(tvOS 26.0, *), outputPolicy.isAudible, !outputPolicy.sharesAudioSe
 ```
 
 Supporting changes: the engine dependency stays a pinned `url:`+`revision:` with **added**
-`traits:` - `["DolbyVisionFelCurves", "TrueHDObjectAudio", "DTSXObjectAudio"]` (the two
+`traits:` - `["DolbyVisionFelCurves", "BitstreamMediaClock", "TrueHDObjectAudio", "DTSXObjectAudio"]` (the two
 object-audio traits are added on top of upstream's own set; dropping `DolbyVisionFelCurves`
 would silently lose FEL conversion); `project.yml` gains `SDKROOT`/`SUPPORTED_PLATFORMS` for
 `Plozz` and `PlozzTopShelf`; attribution and playback-engine docs describe the deviation

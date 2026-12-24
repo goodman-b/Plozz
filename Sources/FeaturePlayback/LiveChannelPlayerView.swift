@@ -406,6 +406,26 @@ public struct LiveChannelPlayerView: View {
         )
     }
 
+    #if os(iOS)
+    @State private var tabletop = PlayerTabletop()
+    @State private var tabletopRoutesWidth: CGFloat = 0
+
+    private var playerLayout: PlayerTabletop {
+        guard isExpanded, !isMultiview, !isCornerPreview, let model,
+              !model.continuesExternally, !model.externalDisplayActive, !model.isPlayingAudioOnly
+        else { return PlayerTabletop() }
+        return tabletop
+    }
+    #endif
+
+    private var showsPresentationControls: Bool {
+        #if os(iOS)
+        controlsVisible && isExpanded && (!touchScrubbing || playerLayout.isActive)
+        #else
+        controlsVisible && isExpanded && !touchScrubbing
+        #endif
+    }
+
     private var playerSurface: some View {
         ZStack {
             (hasInlineControls || isMultiview ? Color.clear : Color.black)
@@ -469,6 +489,16 @@ public struct LiveChannelPlayerView: View {
                         ))
                     }
                 }
+                #if os(iOS)
+                .tabletopPicture(playerLayout)
+                .externalVideoDisplay(
+                    eligible: isExpanded && isActive && isAuthorized && permitsExternalPresentation && !isCornerPreview
+                        && sourceMatches && model.hasPresentedFrame && !model.continuesExternally
+                        && model.interruption == nil && networkBlock == nil && model.networkBlock == nil,
+                    deviceSceneIsActive: scenePhase == .active,
+                    changed: model.setExternalDisplayActive
+                )
+                #endif
                 .videoCardFocusSurface { focused in
                     #if os(tvOS)
                     VideoAudioGlow(state: audioGlow, isActive: showsAudioGlow,
@@ -555,6 +585,11 @@ public struct LiveChannelPlayerView: View {
                     if controlsVisible || touchGestures.skip != nil,
                        hasInlineControls || !sourceMatches || model.interruption == nil {
                         transportOverlay(model, sourceMatches: sourceMatches)
+                            #if os(iOS)
+                            .tabletopControls(playerLayout)
+                            .environment(\.tabletopRoutesWidth, tabletopRoutesWidth)
+                            .environment(\.tabletopLevelsEnabled, playerLayout.isActive && levelsAvailable(model))
+                            #endif
                             .opacity(displayTransition.hidesControls ? 0 : 1)
                             .onAppear(perform: focusPlaybackControlIfNeeded)
                             .transition(.opacity)
@@ -591,11 +626,12 @@ public struct LiveChannelPlayerView: View {
                         permitsExternalPresentation: permitsExternalPresentation
                             && networkBlock == nil && (isExpanded || model.continuesExternally),
                         isVisible: isActive && scenePhase == .active,
-                        showsControls: controlsVisible && isExpanded && !touchScrubbing,
+                        showsControls: showsPresentationControls,
                         intendsPlayback: model.intendsPlayback,
                         isAudioOnly: model.isPlayingAudioOnly,
-                        automaticPictureInPictureEnabled: playbackSettingsModel?.settings.automaticPictureInPicture
-                            ?? displayTransitionSettings().automaticPictureInPicture,
+                        automaticPictureInPictureEnabled: !model.externalDisplayActive
+                            && (playbackSettingsModel?.settings.automaticPictureInPicture
+                                ?? displayTransitionSettings().automaticPictureInPicture),
                         automaticPiP: model.automaticPiP,
                         hasSelectedSubtitle: model.selectedSubtitleID != nil,
                         continuationChanged: { [weak model] in model?.setExternalContinuation($0) },
@@ -607,16 +643,18 @@ public struct LiveChannelPlayerView: View {
                         }
                     ))
                     #if os(iOS)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { tabletopRoutesWidth = $0 }
                     .reportSubtitleControlsFrame(
                         in: model.subtitles.controlsLayout, region: .topControls,
-                        isVisible: controlsVisible && isExpanded && !touchScrubbing
+                        isVisible: showsPresentationControls
                     )
                     // Beside the overlay's close button, as VOD's top bar.
                     .padding(.top, LiveChannelOverlay.touchTopBarInset)
-                    .padding(.leading, LiveChannelOverlay.touchPresentationLeadingInset)
+                    .padding(.leading, playerLayout.isActive ? 72 : LiveChannelOverlay.touchPresentationLeadingInset)
                     .playerCameraSafeRow(minimumHitHeight: 44)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .modifier(PlayerTouchChromePadding(isEnabled: isExpanded, clearsCameraByRow: true))
+                    .tabletopControls(playerLayout)
                     #else
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .padding(.top, 112)
@@ -669,6 +707,11 @@ public struct LiveChannelPlayerView: View {
         .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: controlsVisible)
         .animation(isMultiview && !reduceMotion ? MultiviewMotion.animation : nil, value: model == nil)
         #if os(iOS)
+        .observePlayerTabletop($tabletop)
+        .onPreferenceChange(PlayerTabletopLevelActive.self) { active in
+            touchGestures.isAdjustingTabletopLevel = active
+            if !active { noteControlNavigation() }
+        }
         .preference(
             key: LiveChannelSystemOverlaysHiddenKey.self,
             value: isActive && isAuthorized && isExpanded && !isMultiview && !controlsVisible
@@ -787,6 +830,11 @@ public struct LiveChannelPlayerView: View {
             .onChange(of: playPauseRequest) { _, _ in
                 guard !isExpanded else { return }
                 model?.togglePlayPause()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: LiveVoiceCommand.requested)) { note in
+                guard let command = note.object as? LiveVoiceCommand, isActive, isAudible, countsAsWatching,
+                      isAuthorized, sourceMatchesCurrentModel, let model else { return }
+                command.handle { try handleVoice($0, model: model) }
             }
             .onChange(of: playbackRequest, initial: true) { _, _ in updateSource() }
             .onChange(of: source) { _, _ in
@@ -1446,6 +1494,33 @@ public struct LiveChannelPlayerView: View {
         )
     }
 
+    private func handleVoice(_ action: LiveVoiceCommand.Action, model: LiveChannelPlayerModel) throws {
+        switch action {
+        case .control(.stop): onStopPlayback()
+        case .control(.pause), .control(.resume):
+            guard model.canPause else { throw AppError.accessRestricted }
+            let wantsPause = if case .control(.pause) = action { true } else { false }
+            if (model.userPaused || model.phase == .paused) != wantsPause { togglePlayPause() }
+        case .control(.next): onNextChannel()
+        case .control(.previous): onPreviousChannel()
+        case .control(.skipBack), .control(.skipForward):
+            guard model.transportSeekRange != nil else { throw AppError.accessRestricted }
+            let intervals = touchSkipIntervals()
+            if case .control(.skipBack) = action { seek(by: -intervals.backward.seconds) }
+            else { seek(by: intervals.forward.seconds) }
+        case .seek(let seconds):
+            guard let range = model.transportSeekRange else { throw AppError.accessRestricted }
+            model.seek(to: range.lowerBound + seconds)
+        case .control(.restart):
+            guard let range = model.transportSeekRange else { throw AppError.accessRestricted }
+            model.seek(to: range.lowerBound)
+        case .volume(let percent):
+            guard let player = model.engine.nowPlayingPlayer else { throw AppError.accessRestricted }
+            player.volume = Float(percent) / 100
+        default: throw AppError.accessRestricted
+        }
+    }
+
     private func togglePlayPause() {
         guard let model else { return }
         noteInteraction()
@@ -1472,6 +1547,13 @@ public struct LiveChannelPlayerView: View {
     }
 
     #if os(iOS)
+    private func levelsAvailable(_ model: LiveChannelPlayerModel) -> Bool {
+        touchLevelsEnabled() && isExpanded && !isMultiview
+            && isActive && isAuthorized && sourceMatchesCurrentModel
+            && model.networkBlock == nil && model.hasPresentedFrame && !model.continuesExternally
+            && !guidePresented && !diagnosticsEnabled && !touchScrubbing
+    }
+
     private func mobileGestureSurface(model: LiveChannelPlayerModel) -> some View {
         ZStack {
             PlayerTouchGestureSurface(
@@ -1480,12 +1562,13 @@ public struct LiveChannelPlayerView: View {
                     && model.networkBlock == nil && model.hasPresentedFrame && !model.continuesExternally
                     && !tracksArePresented && !guidePresented && !diagnosticsEnabled && !touchScrubbing
                     && scenePhase == .active,
-                levelsEnabled: touchLevelsEnabled() && isExpanded && !isMultiview
-                    && isActive && isAuthorized && sourceMatchesCurrentModel
-                    && model.networkBlock == nil && model.hasPresentedFrame && !model.continuesExternally
-                    && !tracksArePresented && !guidePresented && !diagnosticsEnabled && !touchScrubbing,
+                levelsEnabled: levelsAvailable(model) && !tracksArePresented,
                 isActive: isActive && isAuthorized && isExpanded && !isMultiview
                     && !model.continuesExternally && scenePhase == .active,
+                dimsDevice: model.externalDisplayActive && model.phase == .playing && !model.userPaused
+                    && !controlsVisible && !touchGestures.isActive && !touchScrubbing
+                    && !tracksArePresented && !guidePresented && !diagnosticsEnabled
+                    && !autoHideVoiceOver && !switchControl,
                 canSeek: model.transportSeekRange != nil,
                 canBoost: false,
                 canZoom: model.engine.capabilities.contains(.videoZoom),
@@ -1896,6 +1979,7 @@ private final class LiveChannelPlayerPlaybackState {
 @MainActor
 @Observable
 private final class LiveChannelPlayerTrackState {
+    private(set) var capabilities: PlayerEngineCapabilities?
     private(set) var audioTracks: [MediaTrack] = []
     private(set) var subtitleTracks: [MediaTrack] = []
     private(set) var selectedAudioID: Int?
@@ -1954,6 +2038,8 @@ private final class LiveChannelPlayerTrackState {
     ///   subtitle selection sent now will be honoured.
     func refresh(engine: any LiveChannelEngine, isReady: Bool = true) {
         refreshStyle(engine: engine)
+        // A renderer can change boost eligibility without changing the track list or applied level.
+        capabilities = engine.capabilities
         let audio = engine.audioTracks
         let captions = engine.subtitleTracks
         if audio != audioTracks { audioTracks = audio }
@@ -2000,6 +2086,7 @@ private final class LiveChannelPlayerTrackState {
 
     func resetProgramme() {
         appliedStyle = nil
+        capabilities = nil
         audioTracks = []
         subtitleTracks = []
         selectedAudioForSource = nil
@@ -2107,6 +2194,7 @@ final class LiveChannelPlayerModel {
     /// From this attempt's tune to its first frame on screen, for Playback Info.
     @ObservationIgnored private(set) var tuneToFirstFrameSeconds: TimeInterval?
     var audioTracks: [MediaTrack] { trackState.audioTracks }
+    var trackCapabilities: PlayerEngineCapabilities { trackState.capabilities ?? engine.capabilities }
     let audioEffects = PlayerAudioEffects()
     var volumeBoost: PlayerVolumeBoost { audioEffects.volumeBoost }
     var subtitleTracks: [MediaTrack] { trackState.subtitleTracks }
@@ -2115,7 +2203,10 @@ final class LiveChannelPlayerModel {
     var subtitles: LiveSubtitleModel { trackState.subtitles }
 
     private(set) var networkBlock: LiveTVNetworkBlock?
-    private(set) var continuesExternally = false
+    private let presentation = PlayerPresentationState()
+    var continuesExternally: Bool { presentation.systemPresentationActive }
+    var externalDisplayActive: Bool { presentation.externalDisplayActive }
+    private var hasExternalPresentation = false
     private var isVisible = true
     private var sceneIsActive = true
     let automaticPiP = AutomaticPictureInPictureHandoff()
@@ -2553,11 +2644,18 @@ final class LiveChannelPlayerModel {
         #else
         let actual = false
         #endif
-        let next = !stopped && permitsExternalPresentation && networkBlock == nil
-            && (presentationRequestedContinuation || actual)
-        guard next != continuesExternally else { return }
+        let permitted = !stopped && permitsExternalPresentation && networkBlock == nil
+        // Only PiP/AirPlay replace the embedded video. The wired scene still
+        // needs that view, but grants the same continuation to the guide.
+        let system = permitted && (presentationRequestedContinuation || actual)
+        let next = system || (permitted && externalDisplayActive)
+        if system != continuesExternally {
+            automaticPiP.cancel()
+            presentation.systemPresentationActive = system
+        }
+        guard next != hasExternalPresentation else { return }
         automaticPiP.cancel()
-        continuesExternally = next
+        hasExternalPresentation = next
         onExternalContinuationChanged?(next)
         if !next, !isVisible {
             stop()
@@ -2747,7 +2845,7 @@ final class LiveChannelPlayerModel {
             lastSessionState = nil
         }
         sessionReporting = reporting
-        if changed, reporting != nil, continuesExternally {
+        if changed, reporting != nil, hasExternalPresentation {
             onExternalContinuationChanged?(true)
         }
     }
@@ -2797,13 +2895,28 @@ final class LiveChannelPlayerModel {
         await commitSeek(generation: attemptGeneration)
     }
 
+    #if os(iOS)
+    func setExternalDisplayActive(_ active: Bool) {
+        guard !stopped, active != externalDisplayActive else { return }
+        presentation.externalDisplayActive = active
+        engine.setExternalDisplayActive(active)
+        refreshExternalContinuation()
+        updateDisplayWakeLease()
+    }
+    #endif
+
+    private func updateDisplayWakeLease() {
+        idleSleepGuard.keepAwake(!stopped && phase == .playing && isVisible && sceneIsActive
+            && !continuesExternally && !presentation.externalDisplayAllowsSleep)
+    }
+
     func handleScenePhase(_ scenePhase: ScenePhase, allowAutomaticStart: Bool = true) {
         sceneIsActive = scenePhase == .active
         refreshExternalContinuation()
         guard !stopped else { return }
-        if continuesExternally {
+        if hasExternalPresentation {
             isSuspended = false
-            idleSleepGuard.allowSleep()
+            updateDisplayWakeLease()
             return
         }
         #if os(tvOS)
@@ -2869,8 +2982,15 @@ final class LiveChannelPlayerModel {
         onPresentationInvalidated?()
         onPresentationInvalidated = nil
         presentationRequestedContinuation = false
-        if continuesExternally {
-            continuesExternally = false
+        presentation.systemPresentationActive = false
+        #if os(iOS)
+        if externalDisplayActive {
+            presentation.externalDisplayActive = false
+            engine.setExternalDisplayActive(false)
+        }
+        #endif
+        if hasExternalPresentation {
+            hasExternalPresentation = false
             onExternalContinuationChanged?(false)
         }
         onExternalContinuationChanged = nil
@@ -3129,7 +3249,7 @@ final class LiveChannelPlayerModel {
                 enforceStartupTimeout()
             }
         }
-        idleSleepGuard.keepAwake(phase == .playing && isVisible && sceneIsActive && !continuesExternally)
+        updateDisplayWakeLease()
         reportSessionActivity(position: snapshot.position)
         if phase == .playing, snapshot.firstFrameReady || audioReady,
            activeSeekID == nil, pendingSeekTarget == nil {

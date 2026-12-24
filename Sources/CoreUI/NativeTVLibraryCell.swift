@@ -137,7 +137,7 @@ public final class NativeTVLibraryCell: UICollectionViewCell, DetailTransitionFo
         let references =
             item.map {
                 hidesThumbnail
-                    ? $0.seriesArtworkReferences(prefersPortrait: true)
+                    ? $0.protectedSeriesArtworkReferences(prefersPortrait: true)
                     : CardArtworkPolicy.standard.references(for: $0, style: style, policy: inheritedPolicy)
             } ?? []
         let variant: ArtworkImageVariant = style == .poster ? .posterCard : .landscapeCard
@@ -280,7 +280,10 @@ public final class NativeTVLibraryCell: UICollectionViewCell, DetailTransitionFo
                         // main thread. Meanwhile the decoded artwork alone stands in, so fast
                         // scrolling does not flash rows of blank tiles. Without artwork the same
                         // item keeps its previous composite, and any other item shows the tile.
-                        if let artwork, compositeItem != itemKey || displayedArtwork != .image,
+                        let needsRoundedPreview = LegacyTVFocusShape.needsExplicitCorners
+                            && (isFocused || compositedArtwork.adjustsImageWhenAncestorFocused)
+                        if !needsRoundedPreview,
+                           let artwork, compositeItem != itemKey || displayedArtwork != .image,
                            abs(artwork.size.width / artwork.size.height - size.width / size.height) < 0.03 {
                             // Only when it already has the poster's shape: the image view scales to fill.
                             willDisplayArtwork(artwork, in: compositedArtwork)
@@ -329,6 +332,12 @@ public final class NativeTVLibraryCell: UICollectionViewCell, DetailTransitionFo
 
     public override func didUpdateFocus(in context: UIFocusUpdateContext, with coordinator: UIFocusAnimationCoordinator) {
         super.didUpdateFocus(in: context, with: coordinator)
+        // A decoded preview has no rounded alpha. Lifting it before the composite
+        // arrives can leave UIKit zoomed into the replacement for the entire focus.
+        if isFocused, LegacyTVFocusShape.needsExplicitCorners, let compositedArtwork,
+           let compositeSource, compositedArtwork.image === compositeSource {
+            compositedArtwork.setArtwork(NativePosterArtworkBitmap.placeholder)
+        }
         compositedArtwork?.updateFocus(isFocused, coordinator: coordinator)
         source.isFocused = isFocused
         updateCaption(animated: true)
@@ -528,7 +537,7 @@ struct NativeLibraryArtworkOverlay: View {
                 MediaArtworkPlaceholder(
                     tint: .secondary, symbol: symbol,
                     cornerRadius: PlozzTheme.Metrics.posterArtCornerRadius,
-                    title: title
+                    title: title, titleFont: .system(size: metrics.cardTitleFontSize, weight: .semibold)
                 )
             }
             indicators

@@ -121,6 +121,31 @@ final class PlayerMoreMenuPresentationTests: XCTestCase {
         try await waitUntil { checked() == ["300%"] }
         state.controls.volumeBoost = .off
         try await waitUntil { checked() == ["Off"] }
+        // A late track selection can change the action's guard without changing the level.
+        func halfBoost() -> UIAction? {
+            audio.presentedMenu?.children.compactMap { $0 as? UIMenu }
+                .first { $0.title == "Volume Boost" }?.children.compactMap { $0 as? UIAction }
+                .first { $0.title == "50%" }
+        }
+        let previousTrackAction = try XCTUnwrap(halfBoost())
+        state.controls.audioOptions = state.controls.audioOptions.map { option in
+            var updated = option
+            updated.isSelected = option.id == 42
+            return updated
+        }
+        try await waitUntil { halfBoost() !== previousTrackAction }
+        perform(previousTrackAction)
+        XCTAssertTrue(state.boostSelections.isEmpty)
+        let currentAction = try XCTUnwrap(halfBoost())
+        perform(currentAction)
+        XCTAssertEqual(state.boostSelections, [.half])
+        state.controls.engineCapabilities.insert(.surroundVolumeBoost)
+        try await waitUntil { halfBoost() !== currentAction }
+        perform(currentAction)
+        XCTAssertEqual(state.boostSelections, [.half])
+        perform(try XCTUnwrap(halfBoost()))
+        XCTAssertEqual(state.boostSelections, [.half, .half])
+        XCTAssertTrue(state.replacingSpatial)
         XCTAssertTrue(state.presentation.isPresented)
         audio.presentationInteraction?.dismissMenu()
         try await waitUntil { !state.presentation.isPresented }
@@ -448,6 +473,37 @@ final class PlayerMoreMenuPresentationTests: XCTestCase {
             self.buttons(in: host.view).count == 1
                 && self.buttons(in: host.view).first?.accessibilityIdentifier == "player-playback-options"
         }
+    }
+
+    func testTabletopMenuOpensFromTheVisibleTileAndRestoresAfterDismissal() async throws {
+        let state = FixtureState(controls: controls())
+        state.layout = .separate
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive })
+        let previous = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: Fixture(state: state).environment(\.playerTabletopControls, true))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            state.presentation.reset()
+            window.isHidden = true
+            window.rootViewController = nil
+            previous?.makeKeyAndVisible()
+        }
+        try await waitUntil { self.buttons(in: host.view).count == 3 }
+        let tiles = buttons(in: host.view)
+        for tile in tiles {
+            XCTAssertNotNil(tile.configuration?.image)
+            XCTAssertTrue(tile.showsMenuAsPrimaryAction)
+            XCTAssertTrue(tile.presentationInteraction === tile.contextMenuInteraction)
+        }
+        let more = try XCTUnwrap(tiles.first { $0.accessibilityIdentifier == "player-settings" })
+        more.performPrimaryAction()
+        try await waitUntil { more.presentedMenu != nil && state.presentation.isPresented }
+        more.contextMenuInteraction?.dismissMenu()
+        try await waitUntil { more.presentedMenu == nil && !state.presentation.isBusy }
+        XCTAssertTrue(more.isEnabled && !more.isHidden && more.alpha > 0)
     }
 
     func testNativeButtonTeardownReleasesOnlyItsOwnOverlappingPresentation() async throws {
@@ -909,6 +965,8 @@ final class PlayerMoreMenuPresentationTests: XCTestCase {
         let presentation = PlayerMenuPresentation()
         var sheet: PlayerMenuDestination?
         var audioSelections: [Int] = []
+        var boostSelections: [PlayerVolumeBoost] = []
+        var replacingSpatial = false
         var qualitySelections: [StreamingQuality] = []
         var support: StreamingQualitySupport = .standard
         var layout = PlayerMenuLayout.consolidated
@@ -923,6 +981,10 @@ final class PlayerMoreMenuPresentationTests: XCTestCase {
             var actions = PlayerMoreMenuActions()
             actions.cinema = state.cinema
             actions.selectAudio = { state.audioSelections.append($0) }
+            actions.setVolumeBoost = { level, spatial in
+                state.boostSelections.append(level)
+                state.replacingSpatial = spatial
+            }
             actions.setQuality = { state.qualitySelections.append($0) }
             return PlayerMoreMenuButton(
                 model: state.controls, availability: .init(

@@ -50,6 +50,18 @@ private struct HomeEntranceReadiness: ViewModifier {
     }
 }
 
+/// The outgoing feed stays mounted during the crossfade. Its scrolling
+/// controls must disappear before the editor toolbar takes the same space.
+private struct HomePageActionVisibility: ViewModifier {
+    @Binding var session: PlozziOSHomeEditSession?
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(session == nil ? 1 : 0)
+            .transaction(value: session != nil) { $0.animation = nil }
+    }
+}
+
 private struct HomeSignInOverlay: ViewModifier {
     let appModel: PlozziOSAppModel
     let isVisible: Bool
@@ -313,6 +325,7 @@ struct PlozziOSHomeView: View {
     @State private var releasePositions: [HomeRowID: UpcomingRelease.ID] = [:]
     @State private var editingHomeRow: PlozziOSHomeRowSettingsRoute?
     @State private var homeEditSession: PlozziOSHomeEditSession?
+    @Namespace private var homeRowMotion
     @State private var homeViewport = PlozziOSHomeEditViewport()
     @State private var heroFreshnessRefresh = HeroFreshnessRefreshDriver()
     private let appModel: PlozziOSAppModel
@@ -429,19 +442,32 @@ struct PlozziOSHomeView: View {
     }
 
     private var homeEditAnimation: Animation? {
-        reduceMotion ? nil : .smooth(duration: 0.32)
+        reduceMotion ? nil : HomeEditorTransition.motion
     }
 
     private var editHomeAction: (() -> Void)? {
         guard let scope = homeEditScope else { return nil }
         return {
-            guard scope == homeEditScope else { return }
+            guard scope == homeEditScope, homeEditSession == nil else { return }
             viewModel.noteHomeNavigationInteraction()
-            let session = PlozziOSHomeEditSession(
-                scope: scope, settings: appModel.settings, accounts: appModel.accountsProviders.resolvedActiveAccounts,
-                initialRow: homeViewport.anchor
-            )
-            withAnimation(homeEditAnimation) { homeEditSession = session }
+            // Commit the native menu dismissal before building the editor's first cards.
+            CATransaction.begin()
+            CATransaction.setCompletionBlock { [settings = appModel.settings] in
+                guard scope == homeEditScope, settings === appModel.settings, homePageIsVisible,
+                      homeIsFrontmost, homeEditSession == nil else { return }
+                let entrance = reduceMotion ? nil : UUID()
+                let session = PlozziOSHomeEditSession(
+                    scope: scope, settings: settings, accounts: appModel.accountsProviders.resolvedActiveAccounts,
+                    initialRow: homeViewport.anchor, entrance: entrance
+                )
+                var transaction = Transaction()
+                transaction.addAnimationCompletion {
+                    guard let entrance, homeEditSession?.entrance == entrance else { return }
+                    homeEditSession?.entrance = nil
+                }
+                withTransaction(transaction) { homeEditSession = session }
+            }
+            CATransaction.commit()
         }
     }
 
@@ -588,6 +614,7 @@ struct PlozziOSHomeView: View {
                         onToggle: toggleTrailerMute
                     )
                 }
+                .plozziOSPageActions()
             }
             // Reinsert the pinned profile item when playback ends. UIKit can
             // otherwise drop it when restoring the vertical bar after rotation.
@@ -657,7 +684,7 @@ struct PlozziOSHomeView: View {
                 for: appModel.settings.homeVisibility.visibility
             )
         }
-        .refreshHomeAtEpisodeRelease(
+        .refreshHomeAtContentBoundaries(
             viewModel, visibility: appModel.settings.homeVisibility.visibility,
             isVisible: scenePhase == .active && homeIsFrontmost && homePageIsVisible && appModel.allowsHomeContentLoading
                 && playbackRequest == nil && pendingResumeRequest == nil
@@ -927,8 +954,10 @@ struct PlozziOSHomeView: View {
         )
         let hasMedia = heroSlotState == .content || presentationRows.contains(where: \.showsHomeMedia)
         let selectedHero = displayHeroItems.first { heroPinnedItemIDs.contains($0.id) } ?? displayHeroItems.first
+        let heroMotion = reduceMotion || heroSlotState != .content ? nil : homeRowMotion
         let scroll = PlozziOSHomeScrollView(
             heroActive: heroSlotState != .hidden, showsPageActions: usesScrollingPageActions,
+            editViewport: homeViewport,
             mediaOpacity: hasMedia ? contentEntrance.opacity : 1
         ) {
             // Retire a carousel the viewer's own settings just invalidated
@@ -983,6 +1012,8 @@ struct PlozziOSHomeView: View {
                     pullModel: heroPullModel
                 )
                 .environment(\.plozzArtworkArea, .home)
+                .background { Color.clear.modifier(HomeHeroMatch(part: .artwork)) }
+                .environment(\.homeHeroMotion, heroMotion)
                 // Warm every slide's logo as soon as the carousel exists.
                 //
                 // `HeroLogoArtwork` shows the styled title while the logo
@@ -1086,6 +1117,7 @@ struct PlozziOSHomeView: View {
                     }
                 }
                 .environment(\.plozzLandscapeTitleLogo, presentation.appearance.titleLogo)
+                .matchedGeometryEffect(id: presentation.id, in: homeRowMotion, properties: .position, anchor: .topLeading)
                 .modifier(PlozziOSHomeRowAnchor(id: presentation.id, viewport: homeViewport))
                 .mediaItemActionContext(.init(isWatchHistoryRow: presentation.isWatchHistoryRow))
                 .environment(\.homeRowEditAction, {
@@ -1105,6 +1137,7 @@ struct PlozziOSHomeView: View {
                 isMuted: trailerController.isMuted,
                 onToggleMute: toggleTrailerMute, onEditHome: editHomeAction, onShowSettings: onShowSettings
             )
+            .modifier(HomePageActionVisibility(session: $homeEditSession))
         }
         let feed = scroll
             .id(ObjectIdentifier(viewModel))
@@ -1154,18 +1187,28 @@ struct PlozziOSHomeView: View {
             if let editSession {
                 PlozziOSHomeEditor(
                     session: editSession, appModel: appModel, viewModel: viewModel, content: content,
-                    presentations: presentationRows, heroItem: heroSlotState == .content ? selectedHero : nil
+                    presentations: presentationRows, heroItem: heroSlotState == .content ? selectedHero : nil,
+                    rowMotion: homeRowMotion
                 ) { row in
                     homeViewport.restore(row)
-                    withAnimation(homeEditAnimation) { homeEditSession = nil }
+                    homeEditSession = nil
                 }
                 .id(ObjectIdentifier(visibility))
-                .transition(.scale(scale: 1.08, anchor: .top).combined(with: .opacity))
+                .environment(\.homeHeroMotion, heroMotion)
+                .zIndex(1)
+                .transition(HomeEditorTransition(reduceMotion: reduceMotion))
             } else {
                 feed
-                    .transition(.scale(scale: 0.92, anchor: .top).combined(with: .opacity))
+                    .transition(.asymmetric(
+                        // The opaque editor cards keep matched artwork visible
+                        // while the newly exposed trailing edge comes into view.
+                        insertion: .opacity.animation(reduceMotion ? nil : HomeEditorTransition.reveal),
+                        removal: .opacity.animation(reduceMotion ? nil : .easeIn(duration: 0.4))
+                    ))
             }
         }
+        // Let the native toolbar swap controls without morphing the profile glass into Done.
+        .animation(homeEditAnimation, value: editSession != nil)
     }
 
     /// Fast cadence while a title is requested but not yet downloading — the
@@ -2052,14 +2095,7 @@ struct PlozziOSHomeHeroCarousel: View {
         GeometryReader { proxy in
             let swipeDistance = max(proxy.size.width, 1)
             let progress = min(abs(dragOffset) / swipeDistance, 1)
-            // Parallax slide: the outgoing image drifts up to `slideTravel` in the
-            // drag direction (partly off-screen, subtle), while the incoming image
-            // enters from the opposite edge and settles into place by the same
-            // amount — both tracking the finger via `progress`, in either direction.
-            let slideTravel = proxy.size.width * 0.35
-            let slideDir: CGFloat = swipeTarget?.forward == true ? -1 : 1
-            let outgoingX = slideDir * slideTravel * progress
-            let incomingX = -slideDir * slideTravel * (1 - progress)
+            let slide = HomeHeroMotion.offsets(width: proxy.size.width, progress: progress, forward: swipeTarget?.forward == true)
             ZStack {
                 if let currentItem {
                     PlozziOSPullResponsiveHomeBackdrop(
@@ -2091,7 +2127,7 @@ struct PlozziOSHomeHeroCarousel: View {
                                     item: dragTargetItem,
                                     style: style,
                                     height: heroHeight,
-                                    contentOffsetX: incomingX,
+                                    contentOffsetX: slide.incoming,
                                     showsTrailer: false,
                                     usesSlidingArtwork: true,
                                     ancestorScale: pullScale,
@@ -2102,7 +2138,7 @@ struct PlozziOSHomeHeroCarousel: View {
                                     item: currentItem,
                                     style: style,
                                     height: heroHeight,
-                                    contentOffsetX: outgoingX,
+                                    contentOffsetX: slide.outgoing,
                                     showsTrailer: false,
                                     usesSlidingArtwork: true,
                                     ancestorScale: pullScale,
@@ -2804,12 +2840,12 @@ struct PlozziOSHomeHeroCarousel: View {
             let velocityProgressPerSecond = abs(releaseVelocity) / distance
             let completionRate = max(velocityProgressPerSecond, 2.8)
             let duration = min(
-                0.34,
+                HomeHeroMotion.duration,
                 max(0.01, remainingProgress / completionRate)
             )
             animation = .easeOut(duration: duration)
         } else {
-            animation = .easeInOut(duration: 0.34)
+            animation = HomeHeroMotion.slide
         }
         // Commit the swap on the animation's COMPLETION (not a fixed Task.sleep,
         // which raced the animation and produced a snap when it fired a hair
@@ -2834,7 +2870,7 @@ struct PlozziOSHomeHeroCarousel: View {
                 // moment at the very end of the transition.
                 + "nowResident=\(backdropIsResident(target))"
             )
-            withAnimation(.easeInOut(duration: 0.24)) {
+            withAnimation(HomeHeroMotion.reveal) {
                 foregroundVisible = true
             }
         }
@@ -3053,14 +3089,14 @@ struct PlozziOSHeroPagingControls: View {
                 Spacer(minLength: 0)
                 pagingButton(forward: true)
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, DesktopHomeHero.arrowInset)
             .disabled(!isEnabled)
         }
     }
 
     private func pagingButton(forward: Bool) -> some View {
         PlozziOSHeroPagingButton(forward: forward, action: { onPage(forward) })
-            .frame(width: 44, height: 64)
+            .frame(width: DesktopHomeHero.arrowSize.width, height: DesktopHomeHero.arrowSize.height)
     }
 }
 
@@ -4566,8 +4602,6 @@ private struct PlozziOSScreenshotPlaybackRegistration: ViewModifier {
         #endif
     }
 }
-#endif
-
 /// Presentation telemetry for Home, kept out of the page body.
 ///
 /// These are `onChange` observers with string formatting, and inline they pushed
@@ -4606,4 +4640,4 @@ private struct HomePresentationDiagnostics: ViewModifier {
             }
     }
 }
-
+#endif

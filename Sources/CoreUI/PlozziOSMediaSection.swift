@@ -9,6 +9,30 @@ public enum PlozziOSPageHeaderLayout {
     public static let actionSpacing: CGFloat = 12
 }
 
+public extension ToolbarContent {
+    func plozziOSPageActions() -> some ToolbarContent {
+        PlozziOSPageActions(content: self)
+    }
+}
+
+// Keep SwiftUI's availability-dependent builder type inside CoreUI. Exposing it
+// to other modules leaves an unresolved opaque type descriptor in iOS archives.
+private struct PlozziOSPageActions<Content: ToolbarContent>: ToolbarContent {
+    let content: Content
+
+    var body: some ToolbarContent {
+        #if canImport(SwiftUI, _version: 8.0.85)
+        if #available(iOS 27.1, *) {
+            content.axisBehavior(.verticalPreferred)
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
+    }
+}
+
 public struct PlozziOSPageHeading: View {
     private let title: Text
     @Environment(\.themePalette) private var palette
@@ -90,7 +114,7 @@ public enum PlozziOSMediaRailLayout {
     }
     public static let visibleSpacing: CGFloat = 12
     public static let shadowClearance: CGFloat = 10
-    public static let desktopBrowseThreshold = 10
+    public static let desktopBrowseThreshold = DesktopMediaRailLayout.browseThreshold
 
     public static func pageInset(
         for sizeClass: UserInterfaceSizeClass?, usesDesktopSizing: Bool = false
@@ -293,7 +317,14 @@ public struct PlozziOSRailViewport<Content: View>: View {
     }
 }
 
+extension EnvironmentValues {
+    @Entry package var homeRailColumnViewport: CGFloat?
+    @Entry package var homeRailToolbarInset: CGFloat = 0
+}
+
 public struct PlozziOSHomeRailLayout<Content: View>: View {
+    @Environment(\.homeRailColumnViewport) private var columnViewport
+    @Environment(\.homeRailToolbarInset) private var toolbarInset
     @Environment(\.plozzMetrics) private var metrics
     @Environment(\.plozzCardStyle) private var cardStyle
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -314,7 +345,8 @@ public struct PlozziOSHomeRailLayout<Content: View>: View {
         PlozziOSRailViewport { width in
             let resolved = Self.posterMetrics(
                 in: width, inset: pageInset ?? PlozziOSMediaRailLayout.pageInset(for: sizeClass),
-                metrics: metrics, cardStyle: cardStyle, isContinueWatching: isContinueWatching
+                metrics: metrics, cardStyle: cardStyle, isContinueWatching: isContinueWatching,
+                columnViewport: columnViewport, toolbarInset: toolbarInset
             )
             content(resolved).environment(\.plozzMetrics, resolved)
         }
@@ -322,7 +354,7 @@ public struct PlozziOSHomeRailLayout<Content: View>: View {
 
     public static func posterMetrics(
         in width: CGFloat, inset: CGFloat, metrics: PlozzMetrics, cardStyle: CardStyle,
-        isContinueWatching: Bool = false
+        isContinueWatching: Bool = false, columnViewport: CGFloat? = nil, toolbarInset: CGFloat = 0
     ) -> PlozzMetrics {
         if metrics.usesDesktopSizing {
             return metrics.fittingDesktopRail(in: width, cardStyle: cardStyle)
@@ -333,16 +365,19 @@ public struct PlozziOSHomeRailLayout<Content: View>: View {
         let spacing = PlozziOSMediaRailLayout.stackSpacing(metrics: metrics, cardStyle: cardStyle)
         guard available.isFinite, available > spacing else { return metrics }
         let artworkGap = spacing + 2 * padding
-        // Retain the standard two-/three-poster phone breakpoints. Apply
-        // density and text growth to the count, never to the fitted width.
-        let standardCount = max(width < 375 ? 2 : 3, floor((available + PlozziOSMediaRailLayout.visibleSpacing) / 164))
+        // The toolbar underlap fits another poster beyond the safe-area columns.
+        let pageWidth = columnViewport ?? width
+        let safeWidth = pageWidth - toolbarInset
+        let minimumColumns: CGFloat = safeWidth < 375 ? 2 : 3
+        let standardCount = max(minimumColumns + (toolbarInset > 0 ? 1 : 0),
+                                floor((pageWidth - inset + PlozziOSMediaRailLayout.visibleSpacing) / 164))
         let preferredScale = max(metrics.scale, metrics.cardTitleFontSize / 15)
         let count = max(1, Int((standardCount / preferredScale).rounded()))
         func artworkWidth(for count: Int) -> CGFloat {
             MediaRailLayout.slotWidth(available: available, count: count, spacing: artworkGap)
         }
         let landscapeCount = MediaRailLayout.wholeCards(
-            available: available, preferredSlot: max(metrics.landscapeWidth, 14 * metrics.cardTitleFontSize),
+            available: pageWidth - inset, preferredSlot: max(metrics.landscapeWidth, 14 * metrics.cardTitleFontSize),
             spacing: artworkGap
         )
         let resolved = metrics.sizingPosters(width: artworkWidth(for: count))

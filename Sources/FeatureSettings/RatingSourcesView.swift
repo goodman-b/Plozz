@@ -2,6 +2,7 @@
 import CoreModels
 import CoreUI
 import SwiftUI
+import TrackerSettingsUI
 
 public struct RatingDiscovery: Sendable {
     struct Identity: Hashable {
@@ -30,10 +31,11 @@ public extension EnvironmentValues {
 
 struct RatingSourcesLink: View {
     @Binding var settings: DetailPageSettings
+    var detail = false
 
     var body: some View {
         SettingsPageLink {
-            RatingSourcesView(settings: $settings)
+            RatingSourcesView(settings: $settings, detail: detail)
         } label: {
             SettingsDisclosureLabel { Text("Rating sources") }
         }
@@ -53,15 +55,17 @@ private extension RatingCategory {
 
 public struct RatingSourcesView: View {
     @Binding private var settings: DetailPageSettings
+    private let detail: Bool
     @Environment(\.ratingDiscovery) private var discovery
     @Environment(SettingsSearchRequest.self) private var search: SettingsSearchRequest?
 
-    public init(settings: Binding<DetailPageSettings>) {
+    public init(settings: Binding<DetailPageSettings>, detail: Bool = true) {
         _settings = settings
+        self.detail = detail
     }
 
     public var body: some View {
-        RatingSourceChoices(settings: $settings, discovery: discovery,
+        RatingSourceChoices(settings: $settings, discovery: discovery, detail: detail,
                             category: search?.targetID == "rating-source-anilist" ? .anime : .movies)
             .id(discovery.identity)
     }
@@ -70,29 +74,31 @@ public struct RatingSourcesView: View {
 private struct RatingSourceChoices: View {
     @Binding var settings: DetailPageSettings
     let discovery: RatingDiscovery
+    let detail: Bool
+    @Environment(\.mdbListService) private var mdbList
     @State var category: RatingCategory
-    @State private var sample = RatingAvailability()
+    @State private var serverSample = RatingAvailability()
     @State private var checking = true
 
-    private var providers: [RatingProviderID] {
-        var ids = settings.orderedSources.filter {
-            $0 != .provider && (!$0.isAnimeOnly || category == .anime)
-        }.map { RatingProviderID($0) }
-        ids += sample.names.keys.filter { $0.source == .provider }.sorted { $0.key < $1.key }
-        return ids
-    }
-
-    private func found(_ id: RatingProviderID) -> Bool {
-        discovery.online.contains(id.source) || sample.coverage[category]?[id] != nil
-    }
-
     var body: some View {
-        let available = providers.filter(found)
-        let unseen = providers.filter { !found($0) }
+        let sample = detail ? serverSample.includingOnline(mdbList?.detailRatingProviders ?? [:]) : serverSample
+        let providers = sample.providers(for: category, settings: settings)
+        let available = providers.filter { sample.found($0, category: category, online: discovery.online) }
+        let unseen = providers.filter { !sample.found($0, category: category, online: discovery.online) }
         GroupedSettingsPage(title: "Rating sources", backIdentifier: "rating-sources-back") {
             #if os(tvOS)
             SettingsSegmentedPicker(options: RatingCategory.allCases, selection: $category, title: { $0.title })
                 .settingsSearchAnchor("rating-source-enabled", fallbackFor: ["rating-source-provider"])
+            if detail {
+                SettingsSectionGroup {
+                    SettingsPageLink {
+                        RatingOrderView(settings: $settings, sample: sample)
+                    } label: {
+                        SettingsDisclosureLabel { Text("Rating order") }
+                    }
+                    .settingsActionRow()
+                }
+            }
             #else
             Picker("Show for", selection: $category) {
                 ForEach(RatingCategory.allCases, id: \.self) { item in
@@ -110,13 +116,13 @@ private struct RatingSourceChoices: View {
             }
             if !available.isEmpty {
                 SettingsSectionGroup("Available") {
-                    rows(available, previewID: "rating-preview-available")
+                    rows(available, sample: sample, previewID: "rating-preview-available")
                 }
             }
             if !unseen.isEmpty && (!checking || discovery.accounts.isEmpty) {
                 let sampled = sample.servers[category] != nil
                 SettingsSectionGroup(sampled ? "Not provided by your servers" : "Unavailable") {
-                    rows(unseen, previewID: "rating-preview-other")
+                    rows(unseen, sample: sample, previewID: "rating-preview-other")
                 } footer: {
                     if sampled {
                         Text("Based on a sample of recent titles. Selected ratings appear when available.")
@@ -130,13 +136,13 @@ private struct RatingSourceChoices: View {
             guard let result = await RatingAvailability.sample(
                 accounts: discovery.accounts, disabledLibraries: discovery.identity.disabledLibraries
             ), !Task.isCancelled else { return }
-            sample = result
+            serverSample = result
             checking = false
         }
     }
 
     @ViewBuilder
-    private func rows(_ ids: [RatingProviderID], previewID: String) -> some View {
+    private func rows(_ ids: [RatingProviderID], sample: RatingAvailability, previewID: String) -> some View {
         RatingSelectionPreview(settings: settings, category: category, providers: ids, names: sample.names)
             .padding(.vertical, 8)
             .accessibilityIdentifier(previewID)
@@ -150,7 +156,7 @@ private struct RatingSourceChoices: View {
                 HStack {
                     RatingSourceName(source: id.source, name: sample.names[id])
                     Spacer()
-                    if count > 0 && count < total && !discovery.online.contains(id.source) {
+                    if count > 0 && count < total && !discovery.online.contains(id.source) && !sample.onlineProviders.contains(id) {
                         HStack {
                             Text("Servers")
                             Text("\(count) of \(total)")
@@ -164,6 +170,28 @@ private struct RatingSourceChoices: View {
     }
 }
 
+#if os(tvOS)
+private struct RatingOrderView: View {
+    @Binding var settings: DetailPageSettings
+    let sample: RatingAvailability
+    @State private var lifting = false
+
+    var body: some View {
+        let ids = sample.providers(for: .anime, settings: settings)
+        GroupedSettingsPage(title: "Rating order", backIdentifier: "rating-order-back") {
+            LiftableReorderList(
+                sections: .init(enabled: ids, disabled: []),
+                disabledSectionTitle: "Hidden", disabledPlaceholder: "No hidden rows",
+                isLifting: $lifting, allowsHiding: false,
+                row: { id in .init(title: RatingSourceName(source: id.source, name: sample.names[id]).title) },
+                onChange: { settings.setProviderOrder($0.enabled) }
+            )
+            Text("Servers that specify their own order keep it.").settingsHelperText()
+        }
+    }
+}
+#endif
+
 public struct RatingSourceName: View {
     let source: RatingSource
     let name: String?
@@ -173,7 +201,9 @@ public struct RatingSourceName: View {
         self.name = name
     }
 
-    public var body: some View {
+    public var body: some View { title }
+
+    var title: Text {
         switch source {
         case .community: Text("Community")
         case .critic: Text("Critics")
@@ -194,21 +224,7 @@ private struct RatingSelectionPreview: View {
         if selected.isEmpty {
             Text("No ratings selected").settingsHelperText()
         } else {
-            RatingsBadgeRow(ratings: selected.enumerated().map { index, id in
-                var rating = ExternalRating(source: id.source, value: 8, scale: .outOfTen)
-                switch id.source {
-                case .rottenTomatoes, .rottenTomatoesAudience, .critic, .anilist:
-                    rating = .init(source: id.source, value: 80, scale: .percent)
-                case .metacritic:
-                    rating = .init(source: id.source, value: 80, scale: .outOfHundred)
-                case .letterboxd:
-                    rating = .init(source: id.source, value: 4, scale: .outOfFive)
-                case .provider:
-                    rating.providerDisplay = .init(sourceID: id.key, name: names[id] ?? id.source.displayName, value: "8", order: index)
-                default: break
-                }
-                return rating
-            })
+            RatingsBadgeRow(ratings: RatingAvailability.preview(selected, names: names))
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Preview")
         }

@@ -25,15 +25,17 @@ final class MDBListSettingsTests: XCTestCase {
         XCTAssertNil(unconfigured.availableForPresentation(isAuthorized: true, profile: profile, activeNamespace: nil))
     }
 
-    func testOnlyAValidatedGrantScopesHomeAndReplacingItDropsTheOldModelKey() async throws {
+    func testPublicAndConnectedHomeReadersInvalidateOnGrantAndProfileChanges() async throws {
         let http = RecordingHTTPClient()
         let tokens = InMemoryTrackerTokenStore()
         let service = MDBListService(
             config: .init(deviceClientID: "test-app"), http: http, tokenStore: tokens, coordinator: .init()
         )
         let scope = "viewer:server"
-        XCTAssertEqual(service.homeModelKey(scope: scope), scope)
-        var keys: Set<String> = []
+        let publicKey = service.homeModelKey(scope: scope)
+        XCTAssertTrue(service.detailRatingProviders.isEmpty)
+        XCTAssertNotEqual(publicKey, scope)
+        var keys: Set<String> = [publicKey]
         for identity in ["first", "second"] {
             try tokens.save(.init(
                 accessToken: "fixture", refreshToken: "fixture", expiresAt: .distantFuture,
@@ -41,6 +43,9 @@ final class MDBListSettingsTests: XCTestCase {
             ))
             http.stub(pathSuffix: "/user", json: #"{"username":"viewer"}"#)
             await service.refreshStatus()
+            XCTAssertEqual(service.detailRatingProviders[.init(.provider, service: "trakt")], "Trakt")
+            XCTAssertNil(service.detailRatingProviders[.init(.provider, service: "additional")])
+            service.observedRatingProviders[.init(.provider, service: "additional")] = "Additional"
             let key = service.homeModelKey(scope: scope)
             XCTAssertNotEqual(key, scope)
             XCTAssertTrue(keys.insert(key).inserted)
@@ -48,7 +53,9 @@ final class MDBListSettingsTests: XCTestCase {
             XCTAssertEqual(service.homeModelKey(scope: scope), key)
         }
         await service.setActiveProfile(namespace: "other")
-        XCTAssertEqual(service.homeModelKey(scope: scope), scope)
+        XCTAssertTrue(keys.insert(service.homeModelKey(scope: scope)).inserted)
+        XCTAssertNil(service.connectionID)
+        XCTAssertTrue(service.detailRatingProviders.isEmpty)
     }
 }
 #endif

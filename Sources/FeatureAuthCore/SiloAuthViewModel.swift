@@ -34,6 +34,10 @@ public final class SiloAuthViewModel {
     public private(set) var checkingPIN = false
     public private(set) var pinError: LocalizedStringResource?
     private let server: MediaServer
+    package func portraitURL(for profile: SiloProfile) -> URL? {
+        SiloProvider.resourceURL(profile.avatar_url, relativeTo: server.baseURL)
+    }
+
     private let deviceID: String
     private let service: SiloAuthentication
     private let verificationOnly: Bool
@@ -70,13 +74,8 @@ public final class SiloAuthViewModel {
                 try await service.validateServer()
                 try Task.checkCancellation()
                 guard generation == current else { return }
-                #if os(tvOS)
-                let platform = "tvos"
-                #else
-                let platform = "ios"
-                #endif
                 stage = .start
-                let challenge = try await service.beginPairing(platform: platform)
+                let challenge = try await service.beginPairing()
                 try Task.checkCancellation()
                 guard generation == current else { return }
                 stage = .approvalLink
@@ -101,7 +100,7 @@ public final class SiloAuthViewModel {
                     guard Date() < deadline else { break }
                     let result: SiloDevicePoll
                     do {
-                        result = try await service.poll(challenge)
+                        result = try await service.poll(challenge, deviceID: deviceID)
                     } catch let failure as SiloSetupFailure where failure.underlying == .serverUnreachable {
                         try Task.checkCancellation()
                         guard generation == current else { return }

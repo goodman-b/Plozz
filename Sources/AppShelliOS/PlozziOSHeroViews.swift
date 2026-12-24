@@ -87,7 +87,7 @@ struct PlozziOSDetailArtworkRevisit: Equatable {
 }
 
 enum PlozziOSHeroMetrics {
-    static let detailContentTopInset: CGFloat = 24
+    static let detailContentTopInset = LandscapeDetailHero.contentTopInset
 
     /// Whether this hero fills its stage by **mirroring** its own bottom edge
     /// into the space the picture doesn't reach, rather than by cropping the
@@ -116,11 +116,7 @@ enum PlozziOSHeroMetrics {
             : 0
         if isRunningOnMac, style == .landscape, surfaceRole == .home,
            let containerHeight, containerHeight.isFinite, containerHeight > 0 {
-            let preferred = min(max(containerHeight * 0.82, 480), 1_020)
-            return min(
-                preferred + accessibilityExtra,
-                max(containerHeight - HeroStageMetrics.minimumPeek, 1)
-            )
+            return DesktopHomeHero.height(in: containerHeight, accessibilityExtra: accessibilityExtra)
         }
         if style == .compactPortrait {
             return HeroStageMetrics.portraitHomeHeight(
@@ -129,14 +125,15 @@ enum PlozziOSHeroMetrics {
                 accessibilityExtra: accessibilityExtra
             )
         }
-        let base: CGFloat = surfaceRole == .detail ? 760 : 680
-        let detailExtra = surfaceRole == .detail ? detailContentTopInset : 0
-        let preferred = base + accessibilityExtra + detailExtra
+        if surfaceRole == .detail {
+            return LandscapeDetailHero.height(in: usesVerticalToolbar ? containerHeight : nil,
+                                              accessibilityExtra: accessibilityExtra)
+        }
+        let preferred = 680 + accessibilityExtra
         if usesVerticalToolbar, let containerHeight, containerHeight.isFinite, containerHeight > 0 {
             if surfaceRole == .home {
                 return min(preferred, max(1, containerHeight - HeroStageMetrics.minimumPeek))
             }
-            if surfaceRole == .detail { return min(preferred, containerHeight) }
         }
         return preferred
     }
@@ -1117,6 +1114,7 @@ struct PlozziOSExtendedHeroArtwork<Picture: View>: View {
     let height: CGFloat
     let surfaceRole: HeroTrailerSurfaceRole
     var topBand: CGFloat = HeroStageMetrics.topReflectionHeight
+    var keepsMirrorDuringResize = false
     @ViewBuilder let picture: (PlozziOSHeroPictureLayout) -> Picture
 
     var body: some View {
@@ -1141,7 +1139,9 @@ struct PlozziOSExtendedHeroArtwork<Picture: View>: View {
                 }
                 sizedPicture(geometry)
                     .offset(y: topHeight)
-                if geometry.reflectionHeight > 0 {
+                // An inserted mirror starts at its final offset, ahead of the growing picture.
+                // Keep its overlap mounted in the short editor preview so both edges interpolate.
+                if geometry.reflectionHeight > 0 || keepsMirrorDuringResize {
                     mirror(geometry, width: width)
                         .environment(\.heroArtworkDisplayReporter, nil)
                         .offset(y: topHeight + geometry.pictureHeight - Self.seamOverlap)
@@ -1289,13 +1289,7 @@ struct PlozziOSHeroArtworkImage: View {
 
     var body: some View {
         if isRunningOnMac, style == .landscape, surfaceRole == .home {
-            GeometryReader { proxy in
-                image
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
-                    .clipped()
-            }
+            DesktopHomeHero.artwork(image)
         } else if fitsLandscapeArtwork, style == .landscape, surfaceRole == .home {
             ExtendedArtworkFill(image: image, sideCrop: 0)
         } else {
@@ -1421,6 +1415,7 @@ private struct PlozziOSHeroBackdrop: View {
     /// Fill the stage by mirroring the picture's bottom edge instead of cropping
     /// the picture until it fills. See ``PlozziOSExtendedHeroArtwork``.
     var extendsArtwork: Bool = false
+    var keepsMirrorDuringResize = false
     let ignoresHorizontalSafeArea: Bool
     let surfaceRole: HeroTrailerSurfaceRole
     let trailerController: HeroTrailerController
@@ -1474,7 +1469,10 @@ private struct PlozziOSHeroBackdrop: View {
     private func picture(_ image: Image) -> some View {
         let artwork = PlozziOSHeroArtworkImage(image: image, style: style, surfaceRole: surfaceRole)
         if extendsArtwork {
-            PlozziOSExtendedHeroArtwork(height: height, surfaceRole: surfaceRole, topBand: topBand) { layout in
+            PlozziOSExtendedHeroArtwork(
+                height: height, surfaceRole: surfaceRole, topBand: topBand,
+                keepsMirrorDuringResize: keepsMirrorDuringResize
+            ) { layout in
                 artwork.frame(width: layout.width, height: layout.height).clipped()
             }
         } else {
@@ -1565,9 +1563,21 @@ private struct PlozziOSHeroBackdrop: View {
 
 /// The editor shows the current Home slide, without carousel, playback or action controls.
 struct PlozziOSHomeHeroStill: View {
+    static func previewHeight(for sizeClass: UserInterfaceSizeClass?) -> CGFloat {
+        sizeClass == .compact ? 240 : 280
+    }
+
     let item: MediaItem
     let spoilers: SpoilerSettings
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.usesHomeRailWidth) private var expanding
+    @Environment(\.homeHeroMotion) private var motion
+    @Environment(\.plozzMetrics) private var metrics
+    @Environment(\.homeRailToolbarInset) private var toolbarInset
+    @Environment(\.plozziOSHeroContainerHeight) private var containerHeight
+    @Environment(\.plozziOSUsesVerticalToolbar) private var usesVerticalToolbar
+    @Environment(\.plozziOSIsRunningOnMac) private var isRunningOnMac
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.locale) private var locale
     @Environment(HeroTrailerController.self) private var trailerController
     @Environment(PlozziOSAppModel.self) private var appModel
@@ -1583,7 +1593,12 @@ struct PlozziOSHomeHeroStill: View {
         let item = subject
         let presentation = HeroPresentation(item: item, artworkStyle: style, surface: .home)
         let settings = appModel.settings.hero.settings
-        let height: CGFloat = style == .compactPortrait ? 240 : 280
+        let expanded = expanding && motion != nil
+        let extendsArtwork = PlozziOSHeroMetrics.extendsArtwork(style: style, surfaceRole: .home)
+        let height = expanded ? PlozziOSHeroMetrics.height(
+            style: style, surfaceRole: .home, dynamicTypeSize: dynamicTypeSize,
+            containerHeight: containerHeight, isRunningOnMac: isRunningOnMac, usesVerticalToolbar: usesVerticalToolbar
+        ) : Self.previewHeight(for: sizeClass)
         ZStack {
             if !spoilers.shouldHideThumbnail(for: item) {
                 PlozziOSHeroBackdrop(
@@ -1595,8 +1610,19 @@ struct PlozziOSHomeHeroStill: View {
                     },
                     sharedResolutionIdentity: nil, style: style, itemID: item.id, height: height,
                     showsScrim: true, showsTrailer: false, appliesFadeMask: false,
+                    extendsArtwork: extendsArtwork, keepsMirrorDuringResize: motion != nil,
                     ignoresHorizontalSafeArea: false, surfaceRole: .home, trailerController: trailerController
                 )
+                .mask {
+                    PlozziOSHeroFadeMask(extendsArtwork: extendsArtwork, upwardExtension: 0.20)
+                        .background(Color.white.opacity(expanded ? 0 : 1))
+                }
+                .frame(height: height)
+                .clipShape(RoundedRectangle(cornerRadius: expanded ? 0 : metrics.borderlessLandscapeCornerRadius))
+                .modifier(HomeHeroMatch(part: .artwork))
+                .padding(.horizontal, expanded ? -HomeEditCardLayout.previewInset : 0)
+                .padding(.trailing, expanded ? -toolbarInset : 0)
+                .frame(height: Self.previewHeight(for: sizeClass), alignment: .top)
             }
             PlozziOSHeroMetadata(
                 presentation: presentation, style: style, mode: .home,
@@ -1606,9 +1632,11 @@ struct PlozziOSHomeHeroStill: View {
             .environment(\.plozziOSHeroLogoSize, settings.logoSize)
             .multilineTextAlignment(style == .compactPortrait ? .center : .leading)
             .plozziOSHeroForegroundPlacement(style: style, logoSize: settings.logoSize)
+            .padding(.horizontal, expanded ? -HomeEditCardLayout.previewInset : 0)
+            .padding(.trailing, expanded ? -toolbarInset : 0)
         }
         .frame(maxWidth: .infinity)
-        .frame(height: height)
+        .frame(height: Self.previewHeight(for: sizeClass))
         .heroArtworkSource(id: item.id)
         .heroArtworkScope()
     }
@@ -1679,7 +1707,7 @@ struct PlozziOSHeroFadeMask: View {
     /// swallows the artwork's edge sooner; dark mode holds the image longer so
     /// it doesn't wash out against the background.
     private var meltStart: CGFloat {
-        colorScheme == .dark ? 0.62 : 0.38
+        HeroArtworkFade.start(isLight: colorScheme == .light)
     }
 
     /// The same idea against the mirror line rather than the whole stage: the
@@ -1698,7 +1726,7 @@ struct PlozziOSHeroFadeMask: View {
     /// narrow phone as a result.
     var body: some View {
         GeometryReader { proxy in
-            gradient(start: start(in: proxy.size))
+            HeroArtworkFade.gradient(isLight: colorScheme == .light, start: start(in: proxy.size))
         }
     }
 
@@ -1723,47 +1751,6 @@ struct PlozziOSHeroFadeMask: View {
         return max(0, baseStart - upwardExtension)
     }
 
-    private func gradient(start: CGFloat) -> some View {
-        let span = max(1 - start, 0.0001)
-        return LinearGradient(
-            stops: colorScheme == .light
-                ? lightModeStops(start: start, span: span)
-                : darkModeStops(start: start, span: span),
-            startPoint: .top,
-            endPoint: .bottom
-        )
-    }
-
-    private func lightModeStops(
-        start: CGFloat,
-        span: CGFloat
-    ) -> [Gradient.Stop] {
-        [
-            .init(color: .black, location: 0),
-            .init(color: .black, location: start),
-            .init(color: .black.opacity(0.98), location: start + span * 0.12),
-            .init(color: .black.opacity(0.90), location: start + span * 0.28),
-            .init(color: .black.opacity(0.72), location: start + span * 0.47),
-            .init(color: .black.opacity(0.46), location: start + span * 0.67),
-            .init(color: .black.opacity(0.22), location: start + span * 0.84),
-            .init(color: .black.opacity(0.07), location: start + span * 0.94),
-            .init(color: .clear, location: 1)
-        ]
-    }
-
-    private func darkModeStops(
-        start: CGFloat,
-        span: CGFloat
-    ) -> [Gradient.Stop] {
-        [
-            .init(color: .black, location: 0),
-            .init(color: .black, location: start),
-            .init(color: .black.opacity(0.72), location: start + span * 0.32),
-            .init(color: .black.opacity(0.36), location: start + span * 0.60),
-            .init(color: .black.opacity(0.10), location: start + span * 0.83),
-            .init(color: .clear, location: 1)
-        ]
-    }
 }
 
 /// The hero's legibility darkening, delegated to the SHARED
@@ -1797,22 +1784,15 @@ struct PlozziOSHeroLegibilityScrim: View {
     /// job undoes the effect the other two exist for.
     var extendsArtwork: Bool = false
 
-    private var tone: Color {
-        colorScheme == .dark ? .black : .white
-    }
-
     var body: some View {
-        HeroLegibilityScrim(
-            tone: tone,
-            edgePeak: extendsArtwork ? 0.62 : 0.55,
-            // A portrait hero has no room for a side wash; only the landscape
-            // layout puts the title in a left-hand column.
-            edges: style == .landscape ? [.leading, .bottom] : [.bottom],
-            sideDarkeningStart: 0.34,
-            // Preserve a small untouched band at the top, then protect every
-            // foreground element with one long, subtle ramp to the bottom.
-            bottomFadeTop: 0.20
-        )
+        if style == .landscape {
+            HeroLegibilityScrim.landscape(isLight: colorScheme == .light, extendsArtwork: extendsArtwork)
+        } else {
+            HeroLegibilityScrim(
+                tone: colorScheme == .dark ? .black : .white, edgePeak: extendsArtwork ? 0.62 : 0.55,
+                edges: [.bottom], sideDarkeningStart: 0.34, bottomFadeTop: 0.20
+            )
+        }
     }
 }
 
@@ -2045,70 +2025,30 @@ private struct PlozziOSSlidingHeroArtwork: View {
     let height: CGFloat
     let offsetX: CGFloat
 
-    private var edgeWidth: CGFloat {
-        width * 0.45
-    }
-
     var body: some View {
-        HStack(spacing: 0) {
-            mirroredEdge(alignment: .trailing)
+        let artwork = FallbackAsyncImage(
+            references: presentation.artworkReferences(settings: artworkPolicy.settings, in: artworkPolicy.area),
+            prefersLandscape: style != .compactPortrait,
+            maxAspectRatio: 3,
+            variant: .heroBackdrop,
+            previewVariant: .heroPreview,
+            artworkPolicy: artworkPolicy.forPlacement(presentation.artworkPlacement),
+            asyncFallbackURL: asyncFallbackURL,
+            pinIdentity: PlozziOSHeroArtworkFallback.cacheIdentity("home:\(presentation.artworkIdentity)", style: style),
+            sharedResolutionIdentity: sharedResolutionIdentity.map {
+                PlozziOSHeroArtworkFallback.cacheIdentity($0, style: style)
+            }
+        ) { image in
+            PlozziOSHeroArtworkImage(image: image, style: style)
+        } placeholder: {
+            palette.backgroundBase
+        }
+        HomeHeroMotion.panel(size: .init(width: width, height: height), offset: offsetX) {
+            artwork.reportingHeroArtwork(id: presentation.itemID)
+        } edge: {
             artwork
-            mirroredEdge(alignment: .leading)
         }
-        .frame(width: width + (edgeWidth * 2), height: height)
-        .offset(x: offsetX)
-        .frame(width: width, height: height)
-        .clipped()
         .ignoresSafeArea(edges: .top)
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-    }
-
-    private var artwork: some View {
-        FallbackAsyncImage(
-            references: presentation.artworkReferences(settings: artworkPolicy.settings, in: artworkPolicy.area),
-            prefersLandscape: style != .compactPortrait,
-            maxAspectRatio: 3,
-            variant: .heroBackdrop,
-            previewVariant: .heroPreview,
-            artworkPolicy: artworkPolicy.forPlacement(presentation.artworkPlacement),
-            asyncFallbackURL: asyncFallbackURL,
-            pinIdentity: PlozziOSHeroArtworkFallback.cacheIdentity("home:\(presentation.artworkIdentity)", style: style),
-            sharedResolutionIdentity: sharedResolutionIdentity.map {
-                PlozziOSHeroArtworkFallback.cacheIdentity($0, style: style)
-            }
-        ) { image in
-            PlozziOSHeroArtworkImage(image: image, style: style)
-        } placeholder: {
-            palette.backgroundBase
-        }
-        .reportingHeroArtwork(id: presentation.itemID)
-        .frame(width: width, height: height)
-        .clipped()
-    }
-
-    private func mirroredEdge(alignment: Alignment) -> some View {
-        FallbackAsyncImage(
-            references: presentation.artworkReferences(settings: artworkPolicy.settings, in: artworkPolicy.area),
-            prefersLandscape: style != .compactPortrait,
-            maxAspectRatio: 3,
-            variant: .heroBackdrop,
-            previewVariant: .heroPreview,
-            artworkPolicy: artworkPolicy.forPlacement(presentation.artworkPlacement),
-            asyncFallbackURL: asyncFallbackURL,
-            pinIdentity: PlozziOSHeroArtworkFallback.cacheIdentity("home:\(presentation.artworkIdentity)", style: style),
-            sharedResolutionIdentity: sharedResolutionIdentity.map {
-                PlozziOSHeroArtworkFallback.cacheIdentity($0, style: style)
-            }
-        ) { image in
-            PlozziOSHeroArtworkImage(image: image, style: style)
-        } placeholder: {
-            palette.backgroundBase
-        }
-        .frame(width: width, height: height)
-        .scaleEffect(x: -1)
-        .frame(width: edgeWidth, height: height, alignment: alignment)
-        .clipped()
     }
 }
 
@@ -2565,6 +2505,7 @@ struct PlozziOSHomeHeroForeground: View {
 }
 
 struct PlozziOSDetailHeroForeground: View {
+    @Environment(\.personalRatingMenu) private var personalRatingMenu
     @State private var isVersionPickerPresented = false
     @State var sourceMenu = PlaybackSourceMenuState()
     @Environment(\.colorScheme) private var colorScheme
@@ -2885,9 +2826,16 @@ struct PlozziOSDetailHeroForeground: View {
             ForEach(inline) { extra in
                 inlineExtraButton(extra)
             }
+            ratingButton
             if hasSourceVersionOptions || !menu.isEmpty || fileBrowserAction != nil {
                 sourceVersionMenuButton(actions: menu, fileBrowserAction: fileBrowserAction)
             }
+        }
+    }
+
+    @ViewBuilder private var ratingButton: some View {
+        if let personalRatingMenu {
+            personalRatingMenu.buttonStyle(PlozziOSHeroActionButtonStyle(kind: .secondary))
         }
     }
 
@@ -2900,11 +2848,12 @@ struct PlozziOSDetailHeroForeground: View {
         ) {
             playActionButton(wrapsText: true)
             heroRequestButton
-            if !extras.isEmpty || hasSourceVersionOptions || fileBrowserAction != nil {
+            if !extras.isEmpty || personalRatingMenu != nil || hasSourceVersionOptions || fileBrowserAction != nil {
                 WrappingHStackLayout(alignment: style == .compactPortrait ? .center : .leading) {
                     ForEach(extras) { extra in
                         inlineExtraButton(extra)
                     }
+                    ratingButton
                     if hasSourceVersionOptions || fileBrowserAction != nil {
                         sourceVersionMenuButton(actions: [], fileBrowserAction: fileBrowserAction)
                     }
@@ -3409,6 +3358,7 @@ struct PlozziOSHeroMetadata: View {
                             .lineLimit(2)
                     }
                     .accessibilityLabel(Text(titlePresentation.title))
+                    .modifier(HomeHeroMatch(part: .title, destination: content != .identity))
                     .accessibilityAddTraits(.isHeader)
                     .onPreferenceChange(SettledDetailTitleID.self) { settledTitleID = $0 }
                 }
@@ -3607,10 +3557,13 @@ struct PlozziOSHeroMetadata: View {
         }
     }
 
+    @Environment(\.supplementalRatings) private var supplementalRatings
+
     private var effectiveRatings: [ExternalRating] {
         detailPageSettings.headerRatings(
             from: mode == .home ? rootPresentation.ratings
-                : HeroContentPolicy.ratings(focused: presentation, root: rootPresentation),
+                : HeroContentPolicy.ratings(focused: presentation, root: rootPresentation,
+                                            supplemental: supplementalRatings),
             kind: rootPresentation.kind, isAnime: rootPresentation.isAnime,
             hidesRatings: hidesRatings
         )

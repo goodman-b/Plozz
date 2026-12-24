@@ -18,18 +18,57 @@ private func forkExpectedObjectAudioRendering(audible: Bool = true, shares: Bool
 @MainActor
 final class LosslessAudioPreferenceTests: XCTestCase {
     #if os(tvOS)
+    func testDTSHDTrialsRejectTheOtherCarrierAndDecodedFallback() {
+        let wide = HDMIAudioSample.dtsHDHighBitRate
+        let standard = HDMIAudioSample.encoded(.dtsHD)
+        XCTAssertTrue(wide.acceptsCarrier(8))
+        XCTAssertFalse(wide.acceptsCarrier(2))
+        XCTAssertFalse(wide.acceptsCarrier(nil))
+        XCTAssertTrue(standard.acceptsCarrier(2))
+        XCTAssertFalse(standard.acceptsCarrier(8))
+        XCTAssertFalse(standard.acceptsCarrier(nil))
+    }
+
+    func testWideDTSHDAndTrueHDClockAreIndependentOfStereoFormats() throws {
+        let engine = try PlozzigenVideoEngine()
+        defer { engine.stop() }
+        var movie = request
+        movie.hdmiAudioPassthrough = .init(formats: [.dtsHD])
+        var options = engine.onDemandLoadOptions(for: movie)
+        XCTAssertTrue(options.audioBitstreamDecodesDTSX)
+        XCTAssertFalse(options.audioBitstreamMediaClock)
+        XCTAssertFalse(options.audioBitstreamDTSHDHighBitRate)
+        movie.hdmiAudioPassthrough.setEightChannelDTSHD(true)
+        options = engine.onDemandLoadOptions(for: movie)
+        XCTAssertTrue(options.audioBitstreamMediaClock)
+        XCTAssertTrue(options.audioBitstreamDTSHDHighBitRate)
+        XCTAssertEqual(options.audioBitstreamPassthroughCodecs, [.dtsHD])
+        PlozzigenVideoEngine.applyLiveOutputPolicy(.init(isAudible: false), to: &options)
+        XCTAssertFalse(options.audioBitstreamMediaClock)
+        XCTAssertFalse(options.audioBitstreamDTSHDHighBitRate)
+        XCTAssertFalse(options.audioBitstreamDecodesDTSX)
+    }
+
     func testHDMIOptionsAreAdditiveAndPreserveTheDecodedFallback() throws {
         let engine = try PlozzigenVideoEngine(losslessAudioPreference: { false })
         defer { engine.stop() }
         var movie = request
-        XCTAssertFalse(engine.onDemandLoadOptions(for: movie).audioBitstreamPassthrough)
+        XCTAssertTrue(engine.onDemandLoadOptions(for: movie).audioBitstreamPassthroughCodecs.isEmpty)
         for provider: ProviderKind in [.jellyfin, .emby, .plex, .silo, .mediaShare] {
             movie.sourceProvider = provider
-            for mode in HDMIAudioPassthrough.allCases {
+            let selections: [(HDMIAudioPassthrough, Set<BitstreamCodec>)] = [
+                (.off, []), (.standard, [.ac3, .eac3, .dts]),
+                (.includeLossless, [.ac3, .eac3, .dts, .dtsHD, .trueHD]),
+                (.init(formats: [.trueHD, .dts]), [.trueHD, .dts]),
+                (.init(formats: [.dtsHD]), [.dtsHD]),
+                (.init(formats: [.eac3]), [.eac3])
+            ]
+            for (mode, expected) in selections {
                 movie.hdmiAudioPassthrough = mode
                 let options = engine.onDemandLoadOptions(for: movie)
-                XCTAssertEqual(options.audioBitstreamPassthrough, mode != .off)
-                XCTAssertEqual(options.audioBitstreamPassthroughLossless, mode == .includeLossless)
+                XCTAssertEqual(options.audioBitstreamPassthroughCodecs, expected)
+                XCTAssertEqual(options.audioBitstreamMediaClock, expected.contains(.trueHD))
+                XCTAssertFalse(options.audioBitstreamDTSHDHighBitRate)
                 XCTAssertEqual(options.audioBridgeMode, .surroundCompat)
                 // Fork: audible non-shared on-demand loads keep the APAC height render even
                 // with passthrough on — the engine bitstreams only the tracks it can carry.
@@ -44,8 +83,7 @@ final class LosslessAudioPreferenceTests: XCTestCase {
         var movie = request
         movie.hdmiAudioPassthrough = .includeLossless
         func assertDecoded(_ options: LoadOptions) {
-            XCTAssertFalse(options.audioBitstreamPassthrough)
-            XCTAssertFalse(options.audioBitstreamPassthroughLossless)
+            XCTAssertTrue(options.audioBitstreamPassthroughCodecs.isEmpty)
         }
         for policy in [LiveChannelOutputPolicy(isAudible: false), .init(sharesAudioSession: true)] {
             assertDecoded(engine.onDemandLoadOptions(for: movie, outputPolicy: policy))

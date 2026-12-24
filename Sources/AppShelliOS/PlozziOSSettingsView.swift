@@ -270,27 +270,18 @@ struct PlozziOSProfileSettingsSection<Header: View, Row: View, Management: View>
             header()
                 .settingsActionRow()
             management()
-            PlozziOSSettingsLanguagePicker(appLanguage: appLanguage)
-                .settingsSearchAnchor("language")
         }
-        SettingsSectionGroup("Watching") {
-            row(.playback)
-            row(.subtitles)
-            row(.trailersAndMusic)
-            row(.liveTV)
-            if !isKidsProfile { row(.downloads) }
-        }
-        SettingsSectionGroup("Personalization") {
-            row(.appearance)
-            row(.editHome)
-            row(.navigation)
-            row(.detail)
-            row(.ratingsAndSpoilers)
-        }
-        SettingsSectionGroup("Connections") {
-            if !showsParentalControls { row(.libraries) }
-            row(.trackers)
-            if !isKidsProfile { row(.seerr) }
+        ForEach(ProfileSettingsCategory.Section.allCases) { section in
+            SettingsSectionGroup(section.title) {
+                ForEach(section.categories(isKids: isKidsProfile, showsParentalControls: showsParentalControls)) { category in
+                    if category == .language {
+                        PlozziOSSettingsLanguagePicker(appLanguage: appLanguage)
+                            .settingsSearchAnchor("language")
+                    } else {
+                        row(category)
+                    }
+                }
+            }
         }
     }
 }
@@ -372,7 +363,8 @@ extension PlozziOSAppModel {
     var cinemaPreviewSupport: CinemaPreviewSettingsSupport? {
         CinemaPreviewSettingsSupport(
             isKids: profiles.activeProfile.isKids, accounts: accountsProviders.resolvedActiveAccounts.map(\.account),
-            libraries: settings.discoveredLibraries.state, disabledLibraryKeys: settings.homeVisibility.visibility.disabledKeys
+            libraries: settings.discoveredLibraries.state, disabledLibraryKeys: settings.homeVisibility.visibility.disabledKeys,
+            resolvedAccounts: accountsProviders.resolvedActiveAccounts
         )
     }
 }
@@ -1625,14 +1617,8 @@ private struct PlozziOSProfilesView: View {
     var onClose: () -> Void = {}
     /// Hands a requested switch to the shell, applied once Settings is gone.
     var onSwitchTo: (String) -> Void = { _ in }
-    /// Whether this list is editing profiles rather than switching between them.
-    ///
-    /// One screen for both, like the tvOS picker: the rows are the same rows, so
-    /// sending editing to its own page duplicated the list and cost a tap. The
-    /// toggle is a full-size ROW at the bottom rather than a control in the
-    /// section header — that header is footnote-sized uppercase, so anything in
-    /// it is tiny by construction.
-    @State private var isEditingProfiles = false
+    @State private var editMode: EditMode = .inactive
+    private var isEditingProfiles: Bool { editMode.isEditing }
 
     private var orderedProfiles: [Profile] { appModel.profiles.profilesByRecency }
 
@@ -1720,22 +1706,18 @@ private struct PlozziOSProfilesView: View {
                     showingAddProfile = true
                 }
                 .settingsActionRow()
-                // Full-size row, so the control is as prominent as what it acts
-                // on. Long-press already reaches editing; this is the version
-                // someone can find without knowing to try.
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) { isEditingProfiles.toggle() }
-                } label: {
-                    Label(
-                        isEditingProfiles ? "Done Editing" : "Edit Profiles",
-                        systemImage: isEditingProfiles ? "checkmark.circle" : "pencil"
-                    )
-                }
-                .settingsActionRow()
             }
         }
         .settingsPageSurface()
         .navigationTitle("Profiles")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                EditButton()
+                    .environment(\.editMode, $editMode)
+                    .tint(palette.primaryText)
+                    .accessibilityIdentifier("settings-profiles-edit")
+            }
+        }
         // One typed value, one push. Closure-based destinations inside this
         // ForEach were all being activated by the containing split/stack,
         // producing a back-stack containing every profile in list order.
@@ -2325,6 +2307,11 @@ private struct PlozziOSDetailPageSettingsView: View {
                 .settingsSearchAnchor("detail-size")
             }
             .settingsSearchGroup(["detail-size", "detail-logo-size", "detail-text-size"])
+            SettingsSectionGroup("TV Shows") {
+                SeasonPickerSetting(selection: $detailPage.settings.seasonPickerStyle)
+                    .settingsSearchAnchor("detail-seasons")
+            }
+            .settingsSearchGroup(["detail-seasons"])
             SettingsSectionGroup("Ratings") {
                 Toggle("Show ratings", isOn: $detailPage.settings.showsHeaderRatings)
                     .settingsSearchAnchor("detail-ratings")
@@ -2374,16 +2361,18 @@ private struct PlozziOSDetailRatingSources: View {
 
 private struct PlozziOSDetailRatingPriorityView: View {
     @Bindable var model: DetailPageSettingsModel
+    @Environment(\.mdbListService) private var mdbList
     @State private var measuredListHeight: CGFloat?
     @Environment(\.themePalette) private var palette
 
     var body: some View {
-        let sources = model.settings.orderedSources.filter { $0 != .provider }
+        let sample = RatingAvailability().includingOnline(mdbList?.detailRatingProviders ?? [:])
+        let sources = sample.providers(for: .anime, settings: model.settings)
         SettingsPageScroll {
             VStack(alignment: .leading, spacing: 8) {
                 List {
                     ForEach(sources, id: \.self) { source in
-                        RatingSourceName(source: source)
+                        RatingSourceName(source: source.source, name: sample.names[source])
                             .listRowSeparator(.hidden, edges: source == sources.last ? .bottom : [])
                             .listRowSeparatorTint(palette.separator)
                             .listRowInsets(EdgeInsets(
@@ -2394,7 +2383,7 @@ private struct PlozziOSDetailRatingPriorityView: View {
                     .onMove { offsets, destination in
                         var order = sources
                         order.move(fromOffsets: offsets, toOffset: destination)
-                        model.settings.ratingSourceOrder = order + [.provider]
+                        model.settings.setProviderOrder(order)
                     }
                 }
                 .listStyle(.plain)

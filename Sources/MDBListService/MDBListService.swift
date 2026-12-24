@@ -20,6 +20,7 @@ public final class MDBListService: TrackerHistorySyncReading {
     public private(set) var codeLifetime: TimeInterval = 300
     public private(set) var verificationURLComplete: URL?
     public private(set) var connectionRevision: UInt64 = 0
+    package var observedRatingProviders: [RatingProviderID: String] = [:]
     @ObservationIgnored public var onConnectionChanged: (@MainActor @Sendable () -> Void)?
     @ObservationIgnored public var onHistorySyncDisconnect: (@MainActor () throws -> Void)?
     @ObservationIgnored public var makeHistoryExport: (@MainActor () throws -> TrackerHistoryExportSession<MDBListHistoryExportTarget>)?
@@ -28,6 +29,7 @@ public final class MDBListService: TrackerHistorySyncReading {
     @ObservationIgnored public var resolveTrackingEpisode: (@MainActor @Sendable (Int, Int, Int) async throws -> MediaItem?)?
     @ObservationIgnored var watchlistCache: MDBListWatchlistDestination?
     @ObservationIgnored let historyReader = MDBListHistoryReader()
+    @ObservationIgnored private(set) var publicFeeds: MDBListPublicFeeds
     @ObservationIgnored private let auth: MDBListAuthService
     @ObservationIgnored private let tokenStore: any TrackerTokenStoring
     @ObservationIgnored private let coordinator: TrackerTokenCoordinator
@@ -35,6 +37,7 @@ public final class MDBListService: TrackerHistorySyncReading {
     @ObservationIgnored private let tracking: TrackerActivationStore
     @ObservationIgnored private let watchlist: TrackerActivationStore
     @ObservationIgnored private var connection: Connection?
+    @ObservationIgnored private let quota = MDBListQuota()
     @ObservationIgnored private var disconnecting = false
     @ObservationIgnored private var statusTask: (id: UUID, scope: StatusScope, task: Task<Void, Never>)?
     @ObservationIgnored private var lastStatus: (scope: StatusScope, date: Date)?
@@ -43,7 +46,7 @@ public final class MDBListService: TrackerHistorySyncReading {
     private struct Connection {
         let identity: String
         let id: String
-        let client: MDBListClient
+        var client: MDBListClient
     }
 
     private struct StatusScope: Equatable {
@@ -66,6 +69,7 @@ public final class MDBListService: TrackerHistorySyncReading {
         self.tokenStore = tokenStore
         self.coordinator = coordinator
         auth = MDBListAuthService(config: config, http: http)
+        publicFeeds = MDBListPublicFeeds(http: http)
         tracking = TrackerActivationStore("mdblist", namespace: namespace, defaults: defaults, defaultEnabled: false)
         watchlist = TrackerActivationStore("mdblist.watchlist", namespace: namespace, defaults: defaults, defaultEnabled: false)
         phase = config.isConfigured ? .unknown : .unavailable
@@ -75,6 +79,17 @@ public final class MDBListService: TrackerHistorySyncReading {
     public var isConfigured: Bool { auth.config.isConfigured }
     public var supportsBrowserAuthorization: Bool { auth.config.pkceClientID != nil }
     public var supportsDeviceAuthorization: Bool { auth.config.deviceClientID != nil }
+
+    package func availableForPresentation(isAuthorized: Bool, profile: Profile, activeNamespace: String?) -> MDBListService? {
+        guard isAuthorized, !profile.isKids, namespace == activeNamespace, supportsDeviceAuthorization else { return nil }
+        return self
+    }
+
+    package func homeModelKey(scope: String) -> String {
+        // A public-only reader must replace a model built before profile authorization.
+        "\(scope)#mdblist:\(connectionRevision)"
+    }
+
     public var hasSavedConnection: Bool { tokenStore.load() != nil }
     /// A cheap render key, never an authorization check.
     public var validatedConnectionRevision: UInt64? {
@@ -83,6 +98,12 @@ public final class MDBListService: TrackerHistorySyncReading {
     }
     public var connectionID: String? { currentConnection?.id }
     public var client: MDBListClient? { currentConnection?.client }
+    package var homeReader: any MDBListReading {
+        MDBListHomeReader(client: client, publicFeeds: publicFeeds)
+    }
+    package func expirePublicLists() async {
+        await publicFeeds.expire()
+    }
     public var trackingAdmissionID: String? { tracking.observedAdmission(for: connectionID) }
     public var watchlistAdmissionID: String? { watchlist.observedAdmission(for: connectionID) }
     public var isTrackingEnabled: Bool { trackingAdmissionID != nil }
@@ -116,6 +137,7 @@ public final class MDBListService: TrackerHistorySyncReading {
     public func setActiveProfile(namespace: String?) async {
         if self.namespace != namespace {
             self.namespace = namespace
+            publicFeeds = MDBListPublicFeeds(http: auth.http)
             disconnecting = false
             invalidate()
             tracking.setNamespace(namespace) { tokenStore.setNamespace(namespace) }
@@ -223,7 +245,12 @@ public final class MDBListService: TrackerHistorySyncReading {
             @escaping @MainActor @Sendable (MDBListDeviceCode, Date) -> Void
         ) async throws -> TrackerTokens
     ) {
-        guard !disconnecting, phase != .savingConnection else { return }
+        guard !disconnecting, permitsTracking() else { return }
+        // A device approval belongs to the profile, not a particular Settings view.
+        switch phase {
+        case .authorizing, .connecting, .savingConnection: return
+        default: break
+        }
         let wasConnected = connection != nil
         invalidate()
         let version = generation.current
@@ -244,6 +271,7 @@ public final class MDBListService: TrackerHistorySyncReading {
                 }
                 try Task.checkCancellation()
                 guard generation.current == version else { return }
+                guard permitsTracking() else { throw CancellationError() }
                 verificationURLComplete = nil
                 phase = .savingConnection
                 tokens.accountIdentity = UUID().uuidString
@@ -272,16 +300,26 @@ public final class MDBListService: TrackerHistorySyncReading {
     private func finishConnection(
         _ tokens: TrackerTokens, store: any TrackerTokenStoring, version: UInt64
     ) async {
-        struct User: Decodable, Sendable { let username: String }
+        struct User: Decodable, Sendable {
+            let username: String
+            let user_id: Int?
+            let is_supporter: Bool?
+        }
+        let id = connectionID(for: tokens.stableAccountIdentity)
         let name: String
+        var isSupporter: Bool?
         var verified = false
         do {
-            let status = MDBListClient(http: auth.http, accessToken: tokens.accessToken) { [generation] in
+            let status = MDBListClient(
+                http: auth.http, accessToken: tokens.accessToken, quota: quota, quotaID: id, now: auth.now
+            ) { [generation] in
                 guard generation.current == version, store.load() == tokens else { throw CancellationError() }
             }
             let user: User = try await status.get("/user")
             guard !user.username.isEmpty else { throw AppError.invalidResponse }
+            if let account = user.user_id { await quota.identify(id, account: account) }
             name = user.username
+            isSupporter = user.is_supporter
             verified = true
         } catch {
             guard accepts(tokens, from: store, version: version) else { return }
@@ -310,14 +348,16 @@ public final class MDBListService: TrackerHistorySyncReading {
             let clientVersion = connection == nil ? version : generation.advance()
             let client = MDBListClient(
                 auth: auth, store: store, coordinator: coordinator,
-                identity: identity, generation: generation, version: clientVersion
+                identity: identity, generation: generation, version: clientVersion, quota: quota, quotaID: id
             ) { [weak self] token in
                 await self?.reject(token, version: clientVersion)
             }
-            connection = Connection(identity: identity, id: connectionID(for: identity), client: client)
+            connection = Connection(identity: identity, id: id, client: client)
+            observedRatingProviders = [:]
             watchlistCache = nil
             connectionRevision &+= 1
         }
+        if let isSupporter { connection?.client.isSupporter = isSupporter }
         phase = .connected(username: name)
         let scope = StatusScope(store)
         let rotated = lastStatus.map { $0.scope.version != scope.version } ?? false
@@ -399,6 +439,7 @@ public final class MDBListService: TrackerHistorySyncReading {
         connectTask?.cancel()
         connectTask = nil
         connection = nil
+        observedRatingProviders = [:]
         verificationURLComplete = nil
         watchlistCache = nil
         connectionRevision &+= 1
@@ -415,6 +456,8 @@ public final class MDBListService: TrackerHistorySyncReading {
             phase = .error("Plozz couldn’t verify the MDBList sign-in. Start again.")
         } else if case MDBListAuthorizationError.denied = error {
             phase = .error("MDBList sign-in was declined.")
+        } else if case MDBListAuthorizationError.insufficientScope = error {
+            phase = .error("MDBList didn’t grant write access. Reconnect to allow tracking and sync.")
         } else if case MDBListAuthorizationError.invalidClient = error {
             phase = .error("MDBList rejected this app’s registration.")
         } else if (error as? AppError) == .serverUnreachable {

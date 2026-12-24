@@ -3,8 +3,21 @@ import Foundation
 import CoreGraphics
 import Observation
 import SwiftUI
+import UIKit
 import CoreModels
 import CoreUI
+
+@MainActor @Observable
+final class PlayerPresentationState {
+    var externalDisplayActive = false
+    var deviceSceneIsActive = true
+    var systemPresentationActive = false
+
+    // Auto-Lock can blank a wired iPad display even when background playback continues.
+    var externalDisplayAllowsSleep: Bool {
+        externalDisplayActive && UIDevice.current.userInterfaceIdiom != .pad
+    }
+}
 
 @MainActor @Observable
 final class PlayerAudioEffects {
@@ -489,6 +502,10 @@ public final class PlayerControlsModel {
     // MARK: Track menus
     public let versions = PlayerVersionMenuModel()
     public let videoZoom = PlayerVideoZoomModel()
+    let presentation = PlayerPresentationState()
+    public var externalDisplayActive: Bool { presentation.externalDisplayActive }
+    public var systemPresentationActive: Bool { presentation.systemPresentationActive }
+    public var deviceSceneIsActive: Bool { presentation.deviceSceneIsActive }
     public var circadian: NightShiftSettingsModel?
     public var audioOptions: [PlayerTrackOption] = []
     public var subtitleOptions: [PlayerTrackOption] = []

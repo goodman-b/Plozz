@@ -115,6 +115,9 @@ public protocol MediaProvider: Sendable {
     /// Trailers attached to this movie that can play without leaving the player.
     func cinemaTrailers(for itemID: String) async throws -> [MediaItem]
 
+    /// A sparse feature needs unambiguous viewer-library evidence when a library is hidden.
+    func cinemaFeatureLibraryID(for itemID: String) async throws -> String?
+
     /// Server-selected clips in presentation order, excluding the main feature.
     /// Resolve library membership when sparse trailer metadata would otherwise
     /// cross a profile's hidden-library boundary.
@@ -420,6 +423,11 @@ public protocol MediaProvider: Sendable {
 /// action without assuming a provider kind or a synthetic container id.
 public protocol MediaFileBrowsing: Sendable {
     var fileBrowserLibrary: MediaLibrary { get }
+    var rawFileBrowserRootID: String { get }
+}
+
+public extension MediaFileBrowsing {
+    var rawFileBrowserRootID: String { fileBrowserLibrary.id }
 }
 
 /// Additive capability for providers or container types that support only a
@@ -777,6 +785,8 @@ public extension MediaProvider {
     func cinemaTrailers(for itemID: String) async throws -> [MediaItem] {
         try await trailers(for: itemID).filter { !$0.isYouTubeTrailer && !$0.opensExternalSource }
     }
+    func cinemaFeatureLibraryID(for itemID: String) async throws -> String? { nil }
+
     func cinemaPreviews(for item: MediaItem, trailerCount: Int, requiresLibraryID: Bool) async throws -> [CinemaPreview] { [] }
 
     func cinemaPreviews(for item: MediaItem, trailerCount: Int) async throws -> [CinemaPreview] {

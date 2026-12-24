@@ -145,7 +145,7 @@ struct LiveTVShellDestination: View {
     private var liveTVContent: some View {
         LiveTVCatalogStorageView(
             load: { try LiveTVCatalogStorage.cache(profileID: profileID) },
-            loading: AnyView(LiveTVLoadingSkeleton(nativeNavigation: usesNativeNavigation))
+            loading: isActive ? AnyView(LiveTVLoadingSkeleton(nativeNavigation: usesNativeNavigation)) : AnyView(Color.clear)
         ) { cache in
             LiveTVLibraryRuntimeView(profileID: profileID, profiles: profiles, accounts: accountsProviders) { library in
                 liveTVContent(cache: cache, library: library)
@@ -237,6 +237,7 @@ struct LiveTVShellDestination: View {
                     PlaybackSettingsStore(namespace: preferencesNamespace).load()
                 },
                 isAuthorized: playback.isAuthorized,
+                onStopPlayback: playback.stopPlayback,
                 onOpenLibraryItem: playback.openLibraryItem,
                 program: playback.program,
                 earlierPrograms: playback.earlierPrograms,
